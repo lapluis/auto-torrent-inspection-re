@@ -22,6 +22,12 @@ pub struct Verification {
     pub calculated: String,
 }
 
+pub fn is_eac(text: &str) -> bool {
+    text.trim_start_matches('\u{feff}')
+        .starts_with("Exact Audio Copy")
+        || SIGNATURE.is_match(text)
+}
+
 impl Verification {
     pub fn is_valid(&self) -> bool {
         self.stored

@@ -3,6 +3,7 @@ use crate::{
     model::{AssSummary, DuplicateGroup, FileEntry, Issue, Report, Severity},
     torrent,
     util::{crc32_file, decode_text, human_size},
+    xld_log,
 };
 use regex::Regex;
 use std::{
@@ -334,7 +335,7 @@ fn deep_file_checks(
         "cue" => check_cue(p, rel, entry, issues),
         "flac" => check_flac(p, rel, entry, issues),
         "png" => check_png(p, entry, issues, rel),
-        "log" => check_eac_log(p, rel, entry, issues),
+        "log" => check_log(p, rel, entry, issues),
         "ass" => {
             if let Err(err) = ass::inspect(p, ass_summary) {
                 issues.push(Issue::new(Severity::Warning, "ass-read", rel, err))
@@ -352,9 +353,20 @@ fn deep_file_checks(
         },
     }
 }
-fn check_eac_log(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
+fn check_log(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
     let Ok(bytes) = fs::read(p) else { return };
-    let results = eac_log::verify(&decode_text(&bytes, None));
+    let text = decode_text(&bytes, None);
+    if xld_log::is_xld(&text) {
+        check_xld_log(&text, rel, entry, issues);
+    } else if eac_log::is_eac(&text) {
+        check_eac_log(&text, rel, entry, issues);
+    } else {
+        entry.details.push("未知日志格式".into());
+    }
+}
+
+fn check_eac_log(text: &str, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
+    let results = eac_log::verify(text);
     let signed = results
         .iter()
         .filter(|result| result.stored.is_some())
@@ -375,6 +387,33 @@ fn check_eac_log(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Is
             rel,
             format!("EAC 日志签名校验失败（{invalid}/{signed}）"),
         ));
+    }
+}
+
+fn check_xld_log(text: &str, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
+    use xld_log::Verification;
+
+    match xld_log::verify(text) {
+        Verification::Valid => entry.details.push("XLD 签名有效".into()),
+        Verification::Unsigned => entry.details.push("XLD 日志（无签名）".into()),
+        Verification::Invalid => {
+            entry.details.push("XLD 签名无效".into());
+            issues.push(Issue::new(
+                Severity::Error,
+                "tampered-log",
+                rel,
+                "XLD 日志签名校验失败",
+            ));
+        }
+        Verification::UnsupportedVersion => {
+            entry.details.push("XLD 签名版本不可信".into());
+            issues.push(Issue::new(
+                Severity::Error,
+                "tampered-log",
+                rel,
+                "XLD 日志版本过旧，签名不可信",
+            ));
+        }
     }
 }
 fn check_cue(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {

@@ -7,6 +7,7 @@ pub mod inspect;
 pub mod model;
 pub mod torrent;
 pub mod util;
+pub mod xld_log;
 
 pub use inspect::{compare_torrents, inspect_path};
 pub use model::{Issue, Report, Severity};
