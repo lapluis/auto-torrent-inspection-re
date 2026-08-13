@@ -10,6 +10,7 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
+use walkdir::WalkDir;
 
 const DEFAULT_TRACKERS: &[&str] = &[
     "http://open.acgtracker.com:1096/announce",
@@ -86,19 +87,15 @@ fn check_trackers(r: &mut Report) {
 }
 
 fn enumerate(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut out = Vec::new();
-    let mut q = vec![root.to_path_buf()];
-    while let Some(dir) = q.pop() {
-        let rd = fs::read_dir(&dir).map_err(|e| format!("无法枚举 {}: {e}", dir.display()))?;
-        for e in rd {
-            let p = e.map_err(|e| e.to_string())?.path();
-            if p.is_dir() {
-                q.push(p)
-            } else if p.is_file() {
-                out.push(p)
-            }
-        }
-    }
+    let mut out = WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Ok(entry) if entry.file_type().is_file() => Some(Ok(entry.into_path())),
+            Ok(_) => None,
+            Err(error) => Some(Err(format!("无法枚举 {}: {error}", root.display()))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     out.sort();
     Ok(out)
 }
@@ -378,19 +375,26 @@ fn check_flac(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue
     }
 }
 fn check_png(p: &Path, entry: &mut FileEntry, issues: &mut Vec<Issue>, rel: &str) {
-    let Ok(b) = fs::read(p) else { return };
-    if b.len() < 29 || &b[..8] != b"\x89PNG\r\n\x1a\n" {
-        issues.push(Issue::new(
+    match imagesize::size(p) {
+        Ok(size) => {
+            let mut header = [0u8; 25];
+            let bit_depth = File::open(p)
+                .and_then(|mut file| file.read_exact(&mut header))
+                .ok()
+                .map(|()| header[24])
+                .map(|depth| format!(" / {depth} bit"))
+                .unwrap_or_default();
+            entry
+                .details
+                .push(format!("{}x{}{bit_depth}", size.width, size.height));
+        }
+        Err(_) => issues.push(Issue::new(
             Severity::Error,
             "invalid-signature",
             rel,
             "PNG 文件头无效",
-        ));
-        return;
+        )),
     }
-    let w = u32::from_be_bytes(b[16..20].try_into().unwrap());
-    let h = u32::from_be_bytes(b[20..24].try_into().unwrap());
-    entry.details.push(format!("{}x{} / {} bit", w, h, b[24]));
 }
 
 fn validate_directory_names(root: &Path, r: &mut Report) {

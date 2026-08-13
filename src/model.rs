@@ -1,6 +1,8 @@
-use std::fmt::{self, Write};
+use serde::Serialize;
+use std::fmt;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Severity {
     Info,
     Warning,
@@ -17,7 +19,7 @@ impl Severity {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Issue {
     pub severity: Severity,
     pub code: &'static str,
@@ -41,7 +43,7 @@ impl Issue {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct TorrentMeta {
     pub name: String,
     pub created_by: String,
@@ -56,28 +58,39 @@ pub struct TorrentMeta {
     pub trackers: Vec<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct FileEntry {
     pub path: String,
     pub size: u64,
     pub details: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct DuplicateGroup {
     pub size: u64,
+    #[serde(serialize_with = "serialize_crc32c")]
     pub crc32c: Option<u32>,
     pub files: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+fn serialize_crc32c<S>(value: &Option<u32>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(value) => serializer.serialize_str(&format!("{value:08X}")),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct AssSummary {
     pub used_fonts: Vec<String>,
     pub style_warnings: Vec<String>,
     pub unexpected_tags: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub input: String,
     pub kind: String,
@@ -86,35 +99,6 @@ pub struct Report {
     pub issues: Vec<Issue>,
     pub duplicates: Vec<DuplicateGroup>,
     pub ass: AssSummary,
-}
-
-fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < ' ' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn json_strings(items: &[String]) -> String {
-    format!(
-        "[{}]",
-        items
-            .iter()
-            .map(|s| format!("\"{}\"", esc(s)))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
 }
 
 impl Report {
@@ -131,86 +115,38 @@ impl Report {
             .count()
     }
     pub fn to_json(&self) -> String {
-        let meta = match &self.torrent {
-            None => "null".to_string(),
-            Some(t) => {
-                let trackers = t
-                    .trackers
-                    .iter()
-                    .map(|x| json_strings(x))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!(
-                    "{{\"name\":\"{}\",\"created_by\":\"{}\",\"creation_date\":{},\"comment\":\"{}\",\"source\":\"{}\",\"encoding\":\"{}\",\"private\":{},\"piece_length\":{},\"info_hash\":\"{}\",\"magnet\":\"{}\",\"trackers\":[{}]}}",
-                    esc(&t.name),
-                    esc(&t.created_by),
-                    t.creation_date.map_or("null".into(), |x| x.to_string()),
-                    esc(&t.comment),
-                    esc(&t.source),
-                    esc(&t.encoding),
-                    t.private,
-                    t.piece_length,
-                    esc(&t.info_hash),
-                    esc(&t.magnet),
-                    trackers
-                )
-            }
+        #[derive(Serialize)]
+        struct Summary {
+            files: usize,
+            errors: usize,
+            warnings: usize,
+        }
+        #[derive(Serialize)]
+        struct JsonReport<'a> {
+            input: &'a str,
+            kind: &'a str,
+            summary: Summary,
+            torrent: &'a Option<TorrentMeta>,
+            files: &'a [FileEntry],
+            issues: &'a [Issue],
+            duplicates: &'a [DuplicateGroup],
+            ass: &'a AssSummary,
+        }
+        let value = JsonReport {
+            input: &self.input,
+            kind: &self.kind,
+            summary: Summary {
+                files: self.files.len(),
+                errors: self.error_count(),
+                warnings: self.warning_count(),
+            },
+            torrent: &self.torrent,
+            files: &self.files,
+            issues: &self.issues,
+            duplicates: &self.duplicates,
+            ass: &self.ass,
         };
-        let files = self
-            .files
-            .iter()
-            .map(|f| {
-                format!(
-                    "{{\"path\":\"{}\",\"size\":{},\"details\":{}}}",
-                    esc(&f.path),
-                    f.size,
-                    json_strings(&f.details)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let issues = self
-            .issues
-            .iter()
-            .map(|i| {
-                format!(
-                    "{{\"severity\":\"{}\",\"code\":\"{}\",\"path\":\"{}\",\"message\":\"{}\"}}",
-                    i.severity.as_str(),
-                    i.code,
-                    esc(&i.path),
-                    esc(&i.message)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        let dup = self
-            .duplicates
-            .iter()
-            .map(|d| {
-                format!(
-                    "{{\"size\":{},\"crc32c\":{},\"files\":{}}}",
-                    d.size,
-                    d.crc32c.map_or("null".into(), |x| format!("\"{x:08X}\"")),
-                    json_strings(&d.files)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            "{{\"input\":\"{}\",\"kind\":\"{}\",\"summary\":{{\"files\":{},\"errors\":{},\"warnings\":{}}},\"torrent\":{},\"files\":[{}],\"issues\":[{}],\"duplicates\":[{}],\"ass\":{{\"used_fonts\":{},\"style_warnings\":{},\"unexpected_tags\":{}}}}}",
-            esc(&self.input),
-            esc(&self.kind),
-            self.files.len(),
-            self.error_count(),
-            self.warning_count(),
-            meta,
-            files,
-            issues,
-            dup,
-            json_strings(&self.ass.used_fonts),
-            json_strings(&self.ass.style_warnings),
-            json_strings(&self.ass.unexpected_tags)
-        )
+        serde_json::to_string(&value).expect("serializing Report cannot fail")
     }
 }
 
@@ -277,5 +213,27 @@ impl fmt::Display for Report {
             writeln!(f, "\nASS 使用字体: {}", self.ass.used_fonts.join(", "))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_uses_standard_escaping_and_crc_format() {
+        let report = Report {
+            input: "a\"b\n中".into(),
+            duplicates: vec![DuplicateGroup {
+                size: 1,
+                crc32c: Some(0xabcd),
+                files: vec!["x\\y".into()],
+            }],
+            ..Default::default()
+        };
+        let value: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
+        assert_eq!(value["input"], "a\"b\n中");
+        assert_eq!(value["duplicates"][0]["crc32c"], "0000ABCD");
+        assert_eq!(value["duplicates"][0]["files"][0], "x\\y");
     }
 }

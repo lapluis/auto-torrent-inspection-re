@@ -1,8 +1,17 @@
+use encoding_rs::{BIG5, GBK, SHIFT_JIS};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use sha1::{Digest, Sha1};
 use std::{
     fs::File,
     io::{self, Read},
     path::Path,
 };
+
+const MAGNET_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
 pub fn human_size(n: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -14,63 +23,17 @@ pub fn human_size(n: u64) -> String {
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02X}")).collect()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut msg = data.to_vec();
-    let bit_len = (msg.len() as u64) * 8;
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    let (mut h0, mut h1, mut h2, mut h3, mut h4) = (
-        0x67452301u32,
-        0xEFCDAB89u32,
-        0x98BADCFEu32,
-        0x10325476u32,
-        0xC3D2E1F0u32,
-    );
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 80];
-        for (i, x) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes(x.try_into().unwrap());
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                _ => (b ^ c ^ d, 0xCA62C1D6),
-            };
-            let t = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(*wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = t;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-    let mut out = [0; 20];
-    for (i, n) in [h0, h1, h2, h3, h4].iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&n.to_be_bytes());
-    }
-    out
+    Sha1::digest(data).into()
 }
 
 pub fn crc32c_file(path: &Path) -> io::Result<u32> {
@@ -93,57 +56,7 @@ pub fn crc32c_file(path: &Path) -> io::Result<u32> {
 }
 
 pub fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(b as char)
-        } else {
-            out.push_str(&format!("%{b:02X}"))
-        }
-    }
-    out
-}
-
-#[cfg(windows)]
-pub fn decode_legacy(bytes: &[u8], codepage: u32) -> String {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MultiByteToWideChar(
-            cp: u32,
-            flags: u32,
-            src: *const u8,
-            src_len: i32,
-            dst: *mut u16,
-            dst_len: i32,
-        ) -> i32;
-    }
-    unsafe {
-        let n = MultiByteToWideChar(
-            codepage,
-            0,
-            bytes.as_ptr(),
-            bytes.len() as i32,
-            std::ptr::null_mut(),
-            0,
-        );
-        if n <= 0 {
-            return String::from_utf8_lossy(bytes).into_owned();
-        }
-        let mut v = vec![0u16; n as usize];
-        MultiByteToWideChar(
-            codepage,
-            0,
-            bytes.as_ptr(),
-            bytes.len() as i32,
-            v.as_mut_ptr(),
-            n,
-        );
-        String::from_utf16_lossy(&v)
-    }
-}
-#[cfg(not(windows))]
-pub fn decode_legacy(bytes: &[u8], _codepage: u32) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    utf8_percent_encode(s, MAGNET_ENCODE_SET).to_string()
 }
 
 pub fn decode_text(bytes: &[u8], declared: Option<&str>) -> String {
@@ -169,12 +82,12 @@ pub fn decode_text(bytes: &[u8], declared: Option<&str>) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_owned();
     }
-    let cp = match declared.unwrap_or("").to_ascii_lowercase().as_str() {
-        "big5" => 950,
-        "shift-jis" | "shift_jis" | "sjis" => 932,
-        _ => 936,
+    let encoding = match declared.unwrap_or("").to_ascii_lowercase().as_str() {
+        "big5" => BIG5,
+        "shift-jis" | "shift_jis" | "sjis" => SHIFT_JIS,
+        _ => GBK,
     };
-    decode_legacy(bytes, cp)
+    encoding.decode(bytes).0.into_owned()
 }
 
 #[cfg(test)]
@@ -197,5 +110,13 @@ mod tests {
             }
         }
         assert_eq!(!crc, 0xE3069283);
+    }
+    #[test]
+    fn url_encoding_preserves_unreserved_characters() {
+        assert_eq!(url_encode("A b-._~中"), "A%20b-._~%E4%B8%AD");
+    }
+    #[test]
+    fn decodes_gbk_text() {
+        assert_eq!(decode_text(&[0xd6, 0xd0, 0xce, 0xc4], Some("gbk")), "中文");
     }
 }
