@@ -1,24 +1,590 @@
-//! Slint desktop front-end. Inspection logic remains independent from the UI.
+//! Native Windows GUI front-end backed by Win32 common controls.
 use crate::{
     inspect_path,
     model::{Issue, Report, Severity},
     util::human_size,
 };
-use rfd::{FileDialog, MessageButtons, MessageDialog, MessageLevel};
-use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
-use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
-use std::{cell::RefCell, path::PathBuf, rc::Rc};
+use native_windows_gui as nwg;
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    rc::{Rc, Weak},
+};
 
-slint::include_modules!();
+const SIDEBAR: i32 = 174;
+const MARGIN: i32 = 12;
+const PATH_HEIGHT: i32 = 30;
+const STATUS_HEIGHT: i32 = 24;
+
+const WM_NOTIFY: u32 = 0x004e;
+const NM_CUSTOMDRAW: u32 = (-12_i32) as u32;
+const CDDS_PREPAINT: u32 = 1;
+const CDDS_ITEMPREPAINT: u32 = 0x0001_0001;
+const CDRF_NOTIFYITEMDRAW: isize = 0x20;
+
+#[repr(C)]
+struct NmHdr {
+    hwnd_from: *mut std::ffi::c_void,
+    id_from: usize,
+    code: u32,
+}
+
+#[repr(C)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct NmCustomDraw {
+    header: NmHdr,
+    draw_stage: u32,
+    hdc: *mut std::ffi::c_void,
+    rect: Rect,
+    item_spec: usize,
+    item_state: u32,
+    item_data: isize,
+}
+
+#[repr(C)]
+struct NmListViewCustomDraw {
+    custom: NmCustomDraw,
+    text_color: u32,
+    background_color: u32,
+}
 
 #[derive(Default)]
 struct AppState {
     current_path: Option<PathBuf>,
     report: Option<Report>,
+    row_colors: Vec<(u32, u32)>,
 }
 
-fn issue_color(issue: Option<&Issue>) -> Color {
-    let rgb = match issue.map(|x| x.code) {
+struct AtiApp {
+    window: nwg::Window,
+    load_torrent: nwg::Button,
+    load_folder: nwg::Button,
+    refresh: nwg::Button,
+    info: nwg::Button,
+    category: nwg::ComboBox<String>,
+    compare: nwg::Button,
+    tree: nwg::Button,
+    show_all: nwg::CheckBox,
+    fix_cue: nwg::CheckBox,
+    current_path: nwg::TextInput,
+    results: nwg::ListView,
+    status: nwg::StatusBar,
+    state: RefCell<AppState>,
+    event_handler: RefCell<Option<nwg::EventHandler>>,
+    draw_handler: RefCell<Option<nwg::RawEventHandler>>,
+}
+
+impl AtiApp {
+    fn build(initial_path: Option<PathBuf>) -> Result<Rc<Self>, nwg::NwgError> {
+        let mut window = nwg::Window::default();
+        nwg::Window::builder()
+            .size((760, 540))
+            .center(true)
+            .title("Auto Torrent Inspection")
+            .accept_files(true)
+            .build(&mut window)?;
+
+        let mut load_torrent = nwg::Button::default();
+        let mut load_folder = nwg::Button::default();
+        let mut refresh = nwg::Button::default();
+        let mut info = nwg::Button::default();
+        let mut category = nwg::ComboBox::default();
+        let mut compare = nwg::Button::default();
+        let mut tree = nwg::Button::default();
+        let mut show_all = nwg::CheckBox::default();
+        let mut fix_cue = nwg::CheckBox::default();
+        let mut current_path = nwg::TextInput::default();
+        let mut results = nwg::ListView::default();
+        let mut status = nwg::StatusBar::default();
+
+        build_button(&mut load_torrent, &window, "载入种子", 12)?;
+        build_button(&mut load_folder, &window, "载入目录", 50)?;
+        build_button(&mut refresh, &window, "刷新", 88)?;
+        build_button(&mut info, &window, "Fonts", 126)?;
+
+        nwg::ComboBox::builder()
+            .position((MARGIN, 166))
+            .size((SIDEBAR - MARGIN * 2, 120))
+            .collection(vec!["全部".to_owned()])
+            .selected_index(Some(0))
+            .parent(&window)
+            .build(&mut category)?;
+
+        build_button(&mut compare, &window, "对比", 204)?;
+        build_button(&mut tree, &window, "查看结构", 242)?;
+        compare.set_visible(false);
+        tree.set_visible(false);
+
+        nwg::CheckBox::builder()
+            .text("显示全部")
+            .position((MARGIN, 442))
+            .size((SIDEBAR - MARGIN * 2, 25))
+            .parent(&window)
+            .build(&mut show_all)?;
+        nwg::CheckBox::builder()
+            .text("修复 CUE")
+            .position((MARGIN, 470))
+            .size((SIDEBAR - MARGIN * 2, 25))
+            .parent(&window)
+            .build(&mut fix_cue)?;
+
+        nwg::TextInput::builder()
+            .text("未载入目录或种子")
+            .readonly(true)
+            .position((SIDEBAR + MARGIN, MARGIN))
+            .size((550, PATH_HEIGHT))
+            .parent(&window)
+            .build(&mut current_path)?;
+
+        nwg::ListView::builder()
+            .position((SIDEBAR + MARGIN, MARGIN + PATH_HEIGHT))
+            .size((550, 450))
+            .list_style(nwg::ListViewStyle::Detailed)
+            .flags(
+                nwg::ListViewFlags::VISIBLE
+                    | nwg::ListViewFlags::TAB_STOP
+                    | nwg::ListViewFlags::SINGLE_SELECTION
+                    | nwg::ListViewFlags::ALWAYS_SHOW_SELECTION,
+            )
+            .ex_flags(nwg::ListViewExFlags::GRID | nwg::ListViewExFlags::FULL_ROW_SELECT)
+            .parent(&window)
+            .build(&mut results)?;
+        results.insert_column(nwg::InsertListViewColumn {
+            index: Some(0),
+            width: Some(190),
+            text: Some("路径".into()),
+            ..Default::default()
+        });
+        results.insert_column(nwg::InsertListViewColumn {
+            index: Some(1),
+            width: Some(330),
+            text: Some("文件名 / 检查结果".into()),
+            ..Default::default()
+        });
+        results.insert_column(nwg::InsertListViewColumn {
+            index: Some(2),
+            fmt: Some(nwg::ListViewColumnFlags::RIGHT),
+            width: Some(90),
+            text: Some("大小".into()),
+        });
+        results.set_headers_enabled(true);
+
+        nwg::StatusBar::builder()
+            .text("等待载入文件或目录")
+            .parent(&window)
+            .build(&mut status)?;
+
+        let app = Rc::new(Self {
+            window,
+            load_torrent,
+            load_folder,
+            refresh,
+            info,
+            category,
+            compare,
+            tree,
+            show_all,
+            fix_cue,
+            current_path,
+            results,
+            status,
+            state: RefCell::new(AppState {
+                current_path: initial_path,
+                ..Default::default()
+            }),
+            event_handler: RefCell::new(None),
+            draw_handler: RefCell::new(None),
+        });
+        app.bind_events()?;
+        app.layout();
+        if app.state.borrow().current_path.is_some() {
+            app.inspect_current();
+        } else {
+            app.set_loaded(false);
+        }
+        Ok(app)
+    }
+
+    fn bind_events(self: &Rc<Self>) -> Result<(), nwg::NwgError> {
+        let weak = Rc::downgrade(self);
+        let handler =
+            nwg::full_bind_event_handler(&self.window.handle, move |event, data, handle| {
+                let Some(app) = weak.upgrade() else { return };
+                match event {
+                    nwg::Event::OnWindowClose => nwg::stop_thread_dispatch(),
+                    nwg::Event::OnResize if handle == app.window.handle => app.layout(),
+                    nwg::Event::OnFileDrop if handle == app.window.handle => {
+                        if let Some(path) = data.on_file_drop().files().first() {
+                            app.load_path(PathBuf::from(path));
+                        }
+                    }
+                    nwg::Event::OnButtonClick if handle == app.load_torrent.handle => {
+                        app.choose_torrent()
+                    }
+                    nwg::Event::OnButtonClick if handle == app.load_folder.handle => {
+                        app.choose_folder()
+                    }
+                    nwg::Event::OnButtonClick if handle == app.refresh.handle => {
+                        app.inspect_current()
+                    }
+                    nwg::Event::OnButtonClick if handle == app.info.handle => app.show_info(),
+                    nwg::Event::OnButtonClick if handle == app.compare.handle => {
+                        app.show_duplicates()
+                    }
+                    nwg::Event::OnButtonClick if handle == app.tree.handle => app.show_tree(),
+                    nwg::Event::OnButtonClick if handle == app.show_all.handle => app.update_rows(),
+                    nwg::Event::OnComboxBoxSelection if handle == app.category.handle => {
+                        app.update_rows()
+                    }
+                    _ => {}
+                }
+            });
+        *self.event_handler.borrow_mut() = Some(handler);
+
+        let weak = Rc::downgrade(self);
+        let list_hwnd = self.results.handle.hwnd().unwrap().cast();
+        let draw_handler = nwg::bind_raw_event_handler(
+            &self.window.handle,
+            0x1_0001,
+            move |_hwnd, message, _wparam, lparam| {
+                if message != WM_NOTIFY || lparam == 0 {
+                    return None;
+                }
+                let draw = unsafe { &mut *(lparam as *mut NmListViewCustomDraw) };
+                if draw.custom.header.hwnd_from.cast::<std::ffi::c_void>() != list_hwnd
+                    || draw.custom.header.code != NM_CUSTOMDRAW
+                {
+                    return None;
+                }
+                match draw.custom.draw_stage {
+                    CDDS_PREPAINT => Some(CDRF_NOTIFYITEMDRAW),
+                    CDDS_ITEMPREPAINT => {
+                        if let Some(app) = Weak::upgrade(&weak)
+                            && let Some((background, foreground)) =
+                                app.state.borrow().row_colors.get(draw.custom.item_spec)
+                        {
+                            draw.background_color = *background;
+                            draw.text_color = *foreground;
+                        }
+                        Some(0)
+                    }
+                    _ => None,
+                }
+            },
+        )?;
+        *self.draw_handler.borrow_mut() = Some(draw_handler);
+        Ok(())
+    }
+
+    fn layout(&self) {
+        let (width, height) = self.window.size();
+        let width = width as i32;
+        let height = height as i32;
+        let content_x = SIDEBAR + MARGIN;
+        let content_width = (width - content_x - MARGIN).max(240);
+        let list_y = MARGIN + PATH_HEIGHT;
+        let list_height = (height - list_y - STATUS_HEIGHT - MARGIN).max(160);
+
+        self.current_path
+            .set_size(content_width as u32, PATH_HEIGHT as u32);
+        self.results.set_position(content_x, list_y);
+        self.results
+            .set_size(content_width as u32, list_height as u32);
+        self.results
+            .set_column_width(0, (content_width * 30 / 100).max(120) as isize);
+        self.results.set_column_width(
+            1,
+            (content_width - content_width * 30 / 100 - 92).max(140) as isize,
+        );
+        self.results.set_column_width(2, 92);
+
+        let bottom = (height - STATUS_HEIGHT - 68).max(290);
+        self.show_all.set_position(MARGIN, bottom);
+        self.fix_cue.set_position(MARGIN, bottom + 28);
+    }
+
+    fn set_loaded(&self, loaded: bool) {
+        self.refresh.set_enabled(loaded);
+        self.info.set_enabled(loaded);
+        self.category.set_enabled(loaded);
+        self.show_all.set_enabled(loaded);
+        self.fix_cue.set_enabled(loaded);
+    }
+
+    fn choose_torrent(&self) {
+        let mut dialog = nwg::FileDialog::default();
+        if nwg::FileDialog::builder()
+            .title("载入 torrent 文件")
+            .action(nwg::FileDialogAction::Open)
+            .filters("Torrent 文件(*.torrent)")
+            .build(&mut dialog)
+            .is_ok()
+            && dialog.run(Some(&self.window))
+            && let Ok(path) = dialog.get_selected_item()
+        {
+            self.load_path(PathBuf::from(path));
+        }
+    }
+
+    fn choose_folder(&self) {
+        let mut dialog = nwg::FileDialog::default();
+        if nwg::FileDialog::builder()
+            .title("载入目录")
+            .action(nwg::FileDialogAction::OpenDirectory)
+            .build(&mut dialog)
+            .is_ok()
+            && dialog.run(Some(&self.window))
+            && let Ok(path) = dialog.get_selected_item()
+        {
+            self.load_path(PathBuf::from(path));
+        }
+    }
+
+    fn load_path(&self, path: PathBuf) {
+        self.state.borrow_mut().current_path = Some(path);
+        self.inspect_current();
+    }
+
+    fn inspect_current(&self) {
+        let Some(path) = self.state.borrow().current_path.clone() else {
+            return;
+        };
+        self.status.set_text(0, "正在检查，请稍候…");
+        self.window.set_enabled(false);
+        match inspect_path(&path, true) {
+            Ok(report) => {
+                let torrent_mode = report.kind == "torrent";
+                let title = report
+                    .torrent
+                    .as_ref()
+                    .map(|metadata| metadata.name.clone())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.window
+                    .set_text(&format!("Auto Torrent Inspection — {title}"));
+                self.current_path.set_text(&path.display().to_string());
+                self.info
+                    .set_text(if torrent_mode { "Tracker" } else { "Fonts" });
+                self.compare.set_visible(!report.duplicates.is_empty());
+                self.tree.set_visible(torrent_mode);
+                self.fix_cue.set_enabled(!torrent_mode);
+                self.category.set_collection(categories(&report));
+                self.category.set_selection(Some(0));
+                self.state.borrow_mut().report = Some(report);
+                self.set_loaded(true);
+                self.update_rows();
+            }
+            Err(error) => {
+                nwg::modal_error_message(&self.window, "载入失败", &error);
+                self.status.set_text(0, "载入失败");
+            }
+        }
+        self.window.set_enabled(true);
+    }
+
+    fn selected_category(&self) -> String {
+        self.category
+            .selection_string()
+            .unwrap_or_else(|| "全部".into())
+    }
+
+    fn update_rows(&self) {
+        let state = self.state.borrow();
+        let Some(report) = &state.report else { return };
+        let category = self.selected_category();
+        let show_all = self.show_all.check_state() == nwg::CheckBoxState::Checked;
+        let mut rows = Vec::new();
+
+        if show_all {
+            for file in report
+                .files
+                .iter()
+                .filter(|file| category_matches(&file.path, &category))
+            {
+                let issue = report.issues.iter().find(|issue| issue.path == file.path);
+                let (path, name) = split_path(&file.path);
+                rows.push((
+                    path.to_owned(),
+                    issue
+                        .map(|issue| format!("{name}  [{}]", issue.message))
+                        .unwrap_or_else(|| name.to_owned()),
+                    human_size(file.size),
+                    issue_color(issue),
+                ));
+            }
+        } else {
+            for issue in report.issues.iter().filter(|issue| {
+                issue.severity != Severity::Info && category_matches(&issue.path, &category)
+            }) {
+                let file = report.files.iter().find(|file| file.path == issue.path);
+                let (path, name, size) = file.map_or_else(
+                    || {
+                        let (path, name) = split_path(&issue.path);
+                        (path, name, String::new())
+                    },
+                    |file| {
+                        let (path, name) = split_path(&file.path);
+                        (path, name, human_size(file.size))
+                    },
+                );
+                rows.push((
+                    path.to_owned(),
+                    format!("{name}  [{}]", issue.message),
+                    size,
+                    issue_color(Some(issue)),
+                ));
+            }
+        }
+        drop(state);
+
+        self.results.set_redraw(false);
+        self.results.clear();
+        let mut colors = Vec::with_capacity(rows.len());
+        for (path, name, size, (background, foreground)) in rows {
+            self.results
+                .insert_items_row(None, &[path.as_str(), name.as_str(), size.as_str()]);
+            colors.push((background, foreground));
+        }
+        self.state.borrow_mut().row_colors = colors;
+        self.results.set_redraw(true);
+        self.results.invalidate();
+
+        let state = self.state.borrow();
+        let report = state.report.as_ref().unwrap();
+        let row_count = self.results.len();
+        self.status.set_text(
+            0,
+            if row_count == 0 {
+                "状态正常, All Green".to_owned()
+            } else {
+                format!(
+                    "发现 {row_count} 个问题  ·  文件 {}  ·  错误 {}  ·  警告 {}",
+                    report.files.len(),
+                    report.error_count(),
+                    report.warning_count()
+                )
+            }
+            .as_str(),
+        );
+    }
+
+    fn show_info(&self) {
+        let state = self.state.borrow();
+        let Some(report) = &state.report else { return };
+        let (title, body) = if let Some(meta) = &report.torrent {
+            (
+                "Tracker",
+                format!(
+                    "{}\n\nMagnet:\n{}",
+                    meta.trackers
+                        .iter()
+                        .map(|tier| tier.join("\n"))
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                    meta.magnet
+                ),
+            )
+        } else {
+            (
+                "Fonts / ASS",
+                format!(
+                    "使用字体:\n{}\n\nStyle 警告:\n{}\n\n非标准标签:\n{}",
+                    report.ass.used_fonts.join("\n"),
+                    report.ass.style_warnings.join("\n"),
+                    report.ass.unexpected_tags.join("\n")
+                ),
+            )
+        };
+        nwg::modal_info_message(&self.window, title, &body);
+    }
+
+    fn show_duplicates(&self) {
+        let state = self.state.borrow();
+        let Some(report) = &state.report else { return };
+        let body = report
+            .duplicates
+            .iter()
+            .map(|group| {
+                format!(
+                    "{} / {}\n{}",
+                    human_size(group.size),
+                    group
+                        .crc32c
+                        .map_or("CRC 未计算".into(), |crc| format!("CRC32C {crc:08X}")),
+                    group.files.join("\n")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        nwg::modal_info_message(&self.window, "重复文件", &body);
+    }
+
+    fn show_tree(&self) {
+        let state = self.state.borrow();
+        let Some(report) = &state.report else { return };
+        let mut body = report
+            .files
+            .iter()
+            .map(|file| format!("{}  ({})", file.path, human_size(file.size)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if body.len() > 30_000 {
+            body.truncate(30_000);
+            body.push_str("\n…");
+        }
+        nwg::modal_info_message(&self.window, "种子结构", &body);
+    }
+}
+
+fn build_button(
+    button: &mut nwg::Button,
+    parent: &nwg::Window,
+    text: &str,
+    y: i32,
+) -> Result<(), nwg::NwgError> {
+    nwg::Button::builder()
+        .text(text)
+        .position((MARGIN, y))
+        .size((SIDEBAR - MARGIN * 2, 30))
+        .parent(parent)
+        .build(button)
+}
+
+fn split_path(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or((".", path))
+}
+
+fn category_matches(path: &str, category: &str) -> bool {
+    category == "全部" || path.split('/').next().unwrap_or("root") == category
+}
+
+fn categories(report: &Report) -> Vec<String> {
+    let mut result = vec!["全部".to_owned()];
+    let mut names = report
+        .files
+        .iter()
+        .map(|file| {
+            file.path
+                .split_once('/')
+                .map(|parts| parts.0)
+                .unwrap_or("root")
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names.dedup();
+    result.extend(names);
+    result
+}
+
+fn issue_rgb(issue: Option<&Issue>) -> u32 {
+    match issue.map(|issue| issue.code) {
         None => 0x92aaf3,
         Some("empty-file") => 0xcad7ce,
         Some("path-too-long") => 0xff0a32,
@@ -30,345 +596,35 @@ fn issue_color(issue: Option<&Issue>) -> Color {
         Some("flac-compression") => 0xcfd8dc,
         Some("invalid-series-name" | "invalid-season-name") => 0xba55d3,
         Some(_) => 0xfb9966,
-    };
-    Color::from_rgb_u8(
-        ((rgb >> 16) & 0xff) as u8,
-        ((rgb >> 8) & 0xff) as u8,
-        (rgb & 0xff) as u8,
-    )
+    }
 }
 
-fn foreground(background: Color) -> Color {
-    let luminance = background.red() as u32 * 299
-        + background.green() as u32 * 587
-        + background.blue() as u32 * 114;
-    if luminance < 100_000 {
-        Color::from_rgb_u8(255, 255, 255)
+fn color_ref(rgb: u32) -> u32 {
+    ((rgb & 0xff) << 16) | (rgb & 0x00ff00) | ((rgb >> 16) & 0xff)
+}
+
+fn issue_color(issue: Option<&Issue>) -> (u32, u32) {
+    let rgb = issue_rgb(issue);
+    let red = (rgb >> 16) & 0xff;
+    let green = (rgb >> 8) & 0xff;
+    let blue = rgb & 0xff;
+    let luminance = red * 299 + green * 587 + blue * 114;
+    let foreground = if luminance < 100_000 {
+        0xffffff
     } else {
-        Color::from_rgb_u8(24, 27, 32)
-    }
-}
-
-fn split_path(path: &str) -> (&str, &str) {
-    path.rsplit_once('/').unwrap_or((".", path))
-}
-
-fn category_matches(path: &str, category: &str) -> bool {
-    category == "全部" || path.split('/').next().unwrap_or("root") == category
-}
-
-fn categories(report: &Report) -> Vec<SharedString> {
-    let mut result = vec![SharedString::from("全部")];
-    let mut names = report
-        .files
-        .iter()
-        .map(|file| {
-            file.path
-                .split_once('/')
-                .map(|x| x.0)
-                .unwrap_or("root")
-                .to_owned()
-        })
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    result.extend(names.into_iter().map(SharedString::from));
-    result
-}
-
-fn selected_category(ui: &MainWindow) -> String {
-    let index = ui.get_category_index().max(0) as usize;
-    ui.get_categories()
-        .row_data(index)
-        .map(|x| x.to_string())
-        .unwrap_or_else(|| "全部".to_string())
-}
-
-fn update_rows(ui: &MainWindow, state: &AppState) {
-    let Some(report) = &state.report else {
-        ui.set_rows(ModelRc::new(VecModel::<ResultRow>::default()));
-        return;
+        0x181b20
     };
-    let show_all = ui.get_show_all();
-    let category = selected_category(ui);
-    let mut rows = Vec::new();
-
-    if show_all {
-        for file in report
-            .files
-            .iter()
-            .filter(|file| category_matches(&file.path, &category))
-        {
-            let issue = report.issues.iter().find(|x| x.path == file.path);
-            let (path, name) = split_path(&file.path);
-            let background = issue_color(issue);
-            rows.push(ResultRow {
-                path: path.into(),
-                name: issue
-                    .map(|x| format!("{name}  [{}]", x.message))
-                    .unwrap_or_else(|| name.to_owned())
-                    .into(),
-                size: human_size(file.size).into(),
-                background,
-                foreground: foreground(background),
-            });
-        }
-    } else {
-        for issue in report.issues.iter().filter(|issue| {
-            issue.severity != Severity::Info && category_matches(&issue.path, &category)
-        }) {
-            let file = report.files.iter().find(|x| x.path == issue.path);
-            let (path, name, size) = file.map_or_else(
-                || ("", issue.path.as_str(), String::new()),
-                |file| {
-                    let (path, name) = split_path(&file.path);
-                    (path, name, human_size(file.size))
-                },
-            );
-            let background = issue_color(Some(issue));
-            rows.push(ResultRow {
-                path: path.into(),
-                name: format!("{name}  [{}]", issue.message).into(),
-                size: size.into(),
-                background,
-                foreground: foreground(background),
-            });
-        }
-    }
-
-    let row_count = rows.len();
-    ui.set_rows(ModelRc::new(VecModel::from(rows)));
-    ui.set_status_text(
-        if row_count == 0 {
-            "状态正常, All Green".to_string()
-        } else {
-            format!(
-                "发现 {row_count} 个问题  ·  文件 {}  ·  错误 {}  ·  警告 {}",
-                report.files.len(),
-                report.error_count(),
-                report.warning_count()
-            )
-        }
-        .into(),
-    );
-}
-
-fn inspect_current(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
-    let Some(path) = state.borrow().current_path.clone() else {
-        return;
-    };
-    ui.set_busy(true);
-    ui.set_status_text("正在检查，请稍候…".into());
-
-    match inspect_path(&path, true) {
-        Ok(report) => {
-            let torrent_mode = report.kind == "torrent";
-            let has_duplicates = !report.duplicates.is_empty();
-            let title = report
-                .torrent
-                .as_ref()
-                .map(|x| x.name.clone())
-                .unwrap_or_else(|| path.display().to_string());
-            ui.set_categories(ModelRc::new(VecModel::from(categories(&report))));
-            ui.set_category_index(0);
-            ui.set_info_label(if torrent_mode { "Tracker" } else { "Fonts" }.into());
-            ui.set_torrent_mode(torrent_mode);
-            ui.set_has_duplicates(has_duplicates);
-            ui.set_loaded(true);
-            ui.set_current_path(path.display().to_string().into());
-            ui.set_window_title(format!("Auto Torrent Inspection — {title}").into());
-            state.borrow_mut().report = Some(report);
-            update_rows(ui, &state.borrow());
-        }
-        Err(error) => {
-            MessageDialog::new()
-                .set_level(MessageLevel::Error)
-                .set_title("载入失败")
-                .set_description(error)
-                .set_buttons(MessageButtons::Ok)
-                .show();
-            ui.set_status_text("载入失败".into());
-        }
-    }
-    ui.set_busy(false);
-}
-
-fn show_info(state: &AppState) {
-    let Some(report) = &state.report else { return };
-    let (title, body) = if let Some(meta) = &report.torrent {
-        (
-            "Tracker",
-            format!(
-                "{}\n\nMagnet:\n{}",
-                meta.trackers
-                    .iter()
-                    .map(|tier| tier.join("\n"))
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-                meta.magnet
-            ),
-        )
-    } else {
-        (
-            "Fonts / ASS",
-            format!(
-                "使用字体:\n{}\n\nStyle 警告:\n{}\n\n非标准标签:\n{}",
-                report.ass.used_fonts.join("\n"),
-                report.ass.style_warnings.join("\n"),
-                report.ass.unexpected_tags.join("\n")
-            ),
-        )
-    };
-    MessageDialog::new()
-        .set_level(MessageLevel::Info)
-        .set_title(title)
-        .set_description(body)
-        .set_buttons(MessageButtons::Ok)
-        .show();
-}
-
-fn show_duplicates(state: &AppState) {
-    let Some(report) = &state.report else { return };
-    let body = report
-        .duplicates
-        .iter()
-        .map(|group| {
-            format!(
-                "{} / {}\n{}",
-                human_size(group.size),
-                group
-                    .crc32c
-                    .map_or("CRC 未计算".into(), |crc| format!("CRC32C {crc:08X}")),
-                group.files.join("\n")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    MessageDialog::new()
-        .set_level(MessageLevel::Info)
-        .set_title("重复文件")
-        .set_description(body)
-        .set_buttons(MessageButtons::Ok)
-        .show();
-}
-
-fn show_tree(state: &AppState) {
-    let Some(report) = &state.report else { return };
-    let mut body = report
-        .files
-        .iter()
-        .map(|file| format!("{}  ({})", file.path, human_size(file.size)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if body.len() > 30_000 {
-        body.truncate(30_000);
-        body.push_str("\n…");
-    }
-    MessageDialog::new()
-        .set_level(MessageLevel::Info)
-        .set_title("种子结构")
-        .set_description(body)
-        .set_buttons(MessageButtons::Ok)
-        .show();
+    (color_ref(rgb), color_ref(foreground))
 }
 
 pub fn run(initial_path: Option<PathBuf>) -> Result<(), String> {
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .select()
-        .map_err(|error| error.to_string())?;
-    let ui = MainWindow::new().map_err(|error| error.to_string())?;
-    let state = Rc::new(RefCell::new(AppState {
-        current_path: initial_path,
-        report: None,
-    }));
-
-    {
-        let weak = ui.as_weak();
-        let state = state.clone();
-        ui.window().on_winit_window_event(move |_, event| {
-            if let WindowEvent::DroppedFile(path) = event {
-                state.borrow_mut().current_path = Some(path.clone());
-                if let Some(ui) = weak.upgrade() {
-                    inspect_current(&ui, &state);
-                }
-            }
-            EventResult::Propagate
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        let state = state.clone();
-        ui.on_load_file(move || {
-            let Some(path) = FileDialog::new()
-                .set_title("载入 torrent 文件")
-                .add_filter("Torrent 文件", &["torrent"])
-                .pick_file()
-            else {
-                return;
-            };
-            state.borrow_mut().current_path = Some(path);
-            if let Some(ui) = weak.upgrade() {
-                inspect_current(&ui, &state);
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let state = state.clone();
-        ui.on_load_folder(move || {
-            let Some(path) = FileDialog::new().set_title("载入目录").pick_folder() else {
-                return;
-            };
-            state.borrow_mut().current_path = Some(path);
-            if let Some(ui) = weak.upgrade() {
-                inspect_current(&ui, &state);
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let state = state.clone();
-        ui.on_refresh(move || {
-            if let Some(ui) = weak.upgrade() {
-                inspect_current(&ui, &state);
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        let state = state.clone();
-        ui.on_filters_changed(move || {
-            if let Some(ui) = weak.upgrade() {
-                update_rows(&ui, &state.borrow());
-            }
-        });
-    }
-    {
-        let state = state.clone();
-        ui.on_show_info(move || show_info(&state.borrow()));
-    }
-    {
-        let state = state.clone();
-        ui.on_show_duplicates(move || show_duplicates(&state.borrow()));
-    }
-    {
-        let state = state.clone();
-        ui.on_show_tree(move || show_tree(&state.borrow()));
-    }
-
-    if state.borrow().current_path.is_some() {
-        inspect_current(&ui, &state);
-    }
-    ui.run().map_err(|error| error.to_string())
+    nwg::init().map_err(|error| error.to_string())?;
+    nwg::Font::set_global_family("Microsoft YaHei UI").map_err(|error| error.to_string())?;
+    let _app = AtiApp::build(initial_path).map_err(|error| error.to_string())?;
+    nwg::dispatch_thread_events();
+    Ok(())
 }
 
 pub fn show_error(message: &str) {
-    MessageDialog::new()
-        .set_level(MessageLevel::Error)
-        .set_title("ATI")
-        .set_description(message)
-        .set_buttons(MessageButtons::Ok)
-        .show();
+    nwg::error_message("ATI", message);
 }
