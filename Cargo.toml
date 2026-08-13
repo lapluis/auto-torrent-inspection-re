@@ -1,0 +1,23 @@
+[package]
+name = "ati"
+version = "0.1.0"
+edition = "2024"
+description = "Rust reimplementation of Auto Torrent Inspection"
+license = "GPL-3.0-only"
+
+[lib]
+name = "ati"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ati"
+path = "src/main.rs"
+
+[[bin]]
+name = "ati-cli"
+path = "src/cli.rs"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1

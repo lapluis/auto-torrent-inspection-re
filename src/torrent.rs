@@ -1,0 +1,147 @@
+use crate::{
+    bencode::{self, Value},
+    model::{FileEntry, TorrentMeta},
+    util::{decode_text, hex, sha1, url_encode},
+};
+use std::{collections::BTreeMap, fs, path::Path};
+
+#[derive(Clone, Debug)]
+pub struct Torrent {
+    pub meta: TorrentMeta,
+    pub files: Vec<FileEntry>,
+    pub single_file: bool,
+}
+
+fn get<'a>(d: &'a BTreeMap<Vec<u8>, Value>, key: &[u8]) -> Option<&'a Value> {
+    d.get(key)
+}
+fn text(v: Option<&Value>, declared: Option<&str>) -> String {
+    v.and_then(Value::bytes)
+        .map(|x| decode_text(x, declared))
+        .unwrap_or_default()
+}
+fn preferred_text(d: &BTreeMap<Vec<u8>, Value>, key: &[u8], declared: Option<&str>) -> String {
+    let mut utf = key.to_vec();
+    utf.extend_from_slice(b".utf-8");
+    let s = text(get(d, &utf), Some("utf-8"));
+    if s.is_empty() {
+        text(get(d, key), declared)
+    } else {
+        s
+    }
+}
+
+pub fn load(path: &Path) -> Result<Torrent, String> {
+    let data = fs::read(path).map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
+    let parsed = bencode::parse(&data).map_err(|e| e.to_string())?;
+    let root = parsed.value.dict().ok_or("torrent 顶层不是字典")?;
+    let declared = text(get(root, b"encoding"), Some("utf-8"));
+    let declared_opt = (!declared.is_empty()).then_some(declared.as_str());
+    let info = get(root, b"info")
+        .and_then(Value::dict)
+        .ok_or("torrent 缺少 info 字典")?;
+    let name = preferred_text(info, b"name", declared_opt);
+    let mut trackers = Vec::new();
+    if let Some(tiers) = get(root, b"announce-list").and_then(Value::list) {
+        for tier in tiers {
+            if let Some(xs) = tier.list() {
+                let urls = xs
+                    .iter()
+                    .map(|x| text(Some(x), Some("utf-8")))
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                trackers.push(urls);
+            }
+        }
+    }
+    let announce = text(get(root, b"announce"), Some("utf-8"));
+    if trackers.is_empty() && !announce.is_empty() {
+        trackers.push(vec![announce]);
+    }
+    let source = text(get(info, b"source"), declared_opt);
+    let publisher = text(get(info, b"publisher"), declared_opt);
+    let hash = sha1(
+        &data[parsed.info_range.ok_or("无法定位原始 info 字典")?.0..parsed.info_range.unwrap().1],
+    );
+    let info_hash = hex(&hash).to_ascii_lowercase();
+    let mut magnet = format!("magnet:?xt=urn:btih:{info_hash}&dn={}", url_encode(&name));
+    for tier in &trackers {
+        for tr in tier {
+            magnet.push_str("&tr=");
+            magnet.push_str(&url_encode(tr));
+        }
+    }
+    let mut files = Vec::new();
+    let single_file = get(info, b"files").is_none();
+    if let Some(xs) = get(info, b"files").and_then(Value::list) {
+        for x in xs {
+            let Some(fd) = x.dict() else { continue };
+            let Some(parts) = get(fd, b"path.utf-8")
+                .or_else(|| get(fd, b"path"))
+                .and_then(Value::list)
+            else {
+                continue;
+            };
+            let components = parts
+                .iter()
+                .map(|v| text(Some(v), declared_opt))
+                .collect::<Vec<_>>();
+            if components
+                .last()
+                .is_some_and(|s| s.starts_with("_____padding_file"))
+            {
+                continue;
+            }
+            files.push(FileEntry {
+                path: components.join("/"),
+                size: get(fd, b"length").and_then(Value::int).unwrap_or(0).max(0) as u64,
+                details: Vec::new(),
+            });
+        }
+    } else {
+        files.push(FileEntry {
+            path: name.clone(),
+            size: get(info, b"length")
+                .and_then(Value::int)
+                .unwrap_or(0)
+                .max(0) as u64,
+            details: Vec::new(),
+        });
+    }
+    Ok(Torrent {
+        meta: TorrentMeta {
+            name,
+            created_by: text(get(root, b"created by"), declared_opt),
+            creation_date: get(root, b"creation date").and_then(Value::int),
+            comment: preferred_text(root, b"comment", declared_opt),
+            source: if source.is_empty() { publisher } else { source },
+            encoding: declared,
+            private: get(info, b"private").and_then(Value::int) == Some(1),
+            piece_length: get(info, b"piece length")
+                .and_then(Value::int)
+                .unwrap_or(0)
+                .max(0) as u64,
+            info_hash,
+            magnet,
+            trackers,
+        },
+        files,
+        single_file,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_minimal_torrent() {
+        let dir = std::env::temp_dir();
+        let p = dir.join("ati-minimal.torrent");
+        fs::write(&p,b"d8:announce14:http://tracker4:infod6:lengthi3e4:name3:foo12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee").unwrap();
+        let t = load(&p).unwrap();
+        assert_eq!(t.meta.name, "foo");
+        assert_eq!(t.files[0].size, 3);
+        assert_eq!(t.meta.info_hash.len(), 40);
+        let _ = fs::remove_file(p);
+    }
+}
