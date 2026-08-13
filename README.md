@@ -1,6 +1,6 @@
 # ATI
 
-这是 [vcb-s/auto-torrent-inspection](https://github.com/vcb-s/auto-torrent-inspection) 的 Rust 复刻。核心检查逻辑不依赖 .NET，也不仅限于 Windows；Windows 上包含一个零依赖原生桌面界面。
+这是 [vcb-s/auto-torrent-inspection](https://github.com/vcb-s/auto-torrent-inspection) 的 Rust 复刻。核心检查逻辑不依赖 .NET，也不仅限于 Windows；桌面界面使用 Rust 原生 GUI 框架 Slint，文件/目录选择器使用系统原生对话框。
 
 ## 功能
 
@@ -18,7 +18,7 @@
 
 ```powershell
 cargo build --release
-# 双击 target\release\ati.exe 打开桌面界面，也可把目录/torrent 拖入窗口
+# 双击 target\release\ati.exe 打开桌面界面，也可把目录/torrent 拖到 exe 上
 target\release\ati-cli.exe "D:\path\to\release"
 target\release\ati-cli.exe --json "D:\path\to\file.torrent"
 target\release\ati-cli.exe compare old.torrent new.torrent
@@ -28,6 +28,6 @@ target\release\ati-cli.exe compare old.torrent new.torrent
 
 ## 与原版的差异
 
-Rust 版将 WinForms 表格重构为原生 Win32 报告窗口和 CLI/JSON 报告。原版 UI 的直接删除文件、在线下载 torrent、自动覆写 CUE 等操作没有放进检查核心；它们属于有副作用的功能。EAC 私有日志签名验证和字体文件内部 family-name 枚举暂未移植。
+Rust 版将 WinForms 表格重构为 Slint 声明式报告窗口和 CLI/JSON 报告；`ati.exe` 仍是 Windows GUI 子系统程序，因此启动时不会弹出控制台。原版 UI 的直接删除文件、在线下载 torrent、自动覆写 CUE 等操作没有放进检查核心；它们属于有副作用的功能。EAC 私有日志签名验证和字体文件内部 family-name 枚举暂未移植。
 
 本项目沿用原项目 GPL-3.0-only 许可证。
