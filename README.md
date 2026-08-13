@@ -8,6 +8,7 @@
 - 展示 tracker 分层列表、comment/source、创建者、私有标记、piece size、SHA-1 info hash 和 magnet 链接
 - 检查 VCB-S 风格命名、路径长度、组合/零宽字符、空文件、文件签名
 - 检查 CUE 的 UTF-8/BOM 和音频文件引用
+- 校验 Exact Audio Copy 日志的 Rijndael-256 签名
 - 提取 FLAC STREAMINFO，显示采样率、位深、压缩率与 Hi-Res 标记
 - 提取 PNG 尺寸；分析 ASS 字体、未定义/未使用 Style 和 mod 标签
 - 按大小+扩展名发现重复文件；本地深度扫描再以标准 CRC32 确认

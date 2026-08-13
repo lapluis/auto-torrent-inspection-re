@@ -1,5 +1,6 @@
 pub mod ass;
 pub mod bencode;
+pub mod eac_log;
 #[cfg(windows)]
 pub mod gui;
 pub mod inspect;

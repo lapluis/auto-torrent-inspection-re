@@ -676,6 +676,7 @@ fn issue_rgb(issue: Option<&Issue>) -> u32 {
         Some("path-too-long") => 0xff0a32,
         Some("unexpected-character") => 0x2e373b,
         Some("invalid-signature") => 0x009933,
+        Some("tampered-log") => 0x8b4513,
         Some("cue-encoding") => 0x51559b,
         Some("cue-no-bom") => 0xfbbc05,
         Some("cue-missing-audio") => 0xff6538,

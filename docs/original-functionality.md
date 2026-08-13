@@ -41,7 +41,6 @@ SeriesDir
 
 ## 尚未移植
 
-- EAC 私有签名算法的 `.log` 完整性验证。
 - 从 TTF/OTF 内部读取所有本地化 family name，并与 ASS 字体集合核对。
 - 原版禁用代码块中的 WebP readme 自动生成。
 

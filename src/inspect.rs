@@ -1,5 +1,5 @@
 use crate::{
-    ass,
+    ass, eac_log,
     model::{AssSummary, DuplicateGroup, FileEntry, Issue, Report, Severity},
     torrent,
     util::{crc32_file, decode_text, human_size},
@@ -334,6 +334,7 @@ fn deep_file_checks(
         "cue" => check_cue(p, rel, entry, issues),
         "flac" => check_flac(p, rel, entry, issues),
         "png" => check_png(p, entry, issues, rel),
+        "log" => check_eac_log(p, rel, entry, issues),
         "ass" => {
             if let Err(err) = ass::inspect(p, ass_summary) {
                 issues.push(Issue::new(Severity::Warning, "ass-read", rel, err))
@@ -349,6 +350,31 @@ fn deep_file_checks(
             Err(e) => issues.push(Issue::new(Severity::Warning, "file-read", rel, e)),
             _ => {}
         },
+    }
+}
+fn check_eac_log(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
+    let Ok(bytes) = fs::read(p) else { return };
+    let results = eac_log::verify(&decode_text(&bytes, None));
+    let signed = results
+        .iter()
+        .filter(|result| result.stored.is_some())
+        .count();
+    if signed == 0 {
+        entry.details.push("EAC 日志（无签名）".into());
+        return;
+    }
+    let invalid = results
+        .iter()
+        .filter(|result| result.stored.is_some() && !result.is_valid())
+        .count();
+    entry.details.push(format!("EAC 签名 {signed} 项"));
+    if invalid > 0 {
+        issues.push(Issue::new(
+            Severity::Error,
+            "tampered-log",
+            rel,
+            format!("EAC 日志签名校验失败（{invalid}/{signed}）"),
+        ));
     }
 }
 fn check_cue(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
