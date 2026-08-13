@@ -2,13 +2,15 @@ use crate::{
     ass,
     model::{AssSummary, DuplicateGroup, FileEntry, Issue, Report, Severity},
     torrent,
-    util::{crc32c_file, decode_text, human_size},
+    util::{crc32_file, decode_text, human_size},
 };
+use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 use walkdir::WalkDir;
 
@@ -55,6 +57,8 @@ fn inspect_torrent(path: &Path) -> Result<Report, String> {
         ));
     }
     validate_virtual(&mut r);
+    let torrent_name = r.torrent.as_ref().map(|meta| meta.name.clone()).unwrap();
+    validate_tree_directories(&mut r, &torrent_name);
     check_trackers(&mut r);
     duplicates_by_size(&mut r, false);
     Ok(r)
@@ -147,6 +151,28 @@ fn ext(path: &Path) -> String {
 fn in_area(rel: &str, name: &str) -> bool {
     rel == name || rel.starts_with(&format!("{name}/")) || rel.contains(&format!("/{name}/"))
 }
+const GROUP: &str = r"[^\[\]]*VCB-S(?:tudio)?[^\[\]]*";
+const TITLE: &str = r"(?:[^\[\] ]+[^\[\]]*[^\[\] ]+|[^\[\] ]+)";
+const PROFILE: &str = r"(?:(?:Hi10p|Hi444pp|Ma1(?:0|2)p|Ma444-1(?:0|2)p)_)?(?:[1-9][0-9]{2,3}p|4K)(?:_(?:HDR10?|SDR|DoVi(?:_P[0-9.]+)?))?";
+const AV_FORMAT: &str = r"(?:x264|x265|svtav1)(?:_[0-9]?flac)?(?:_[0-9]?aac)?(?:_[0-9]?eac3)?(?:_[0-9]?ac3)?(?:_[0-9]?dts)?";
+
+static SERIES_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^\[{GROUP}\] {TITLE}$")).unwrap());
+static SEASON_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^\[{GROUP}\] {TITLE} \[{PROFILE}\]$")).unwrap());
+static NORMAL_FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^\[{GROUP}\] {TITLE} (?:\[{TITLE}\])?\[{PROFILE}\]\[{AV_FORMAT}\](?:(?:\.[A-Za-z0-9_&-]+)?\.ass|(?:\[[A-Za-z0-9_&-]+\])?\.(?:mkv|mka|mp4))$"
+    ))
+    .unwrap()
+});
+static SPECIAL_FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^\[{GROUP}\] {TITLE} \[{TITLE}\]\.(?:png|7z|zip|flac|m4a|eac3|ac3|dts)$"
+    ))
+    .unwrap()
+});
+
 fn naming_looks_valid(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     if name == "readme about WebP.txt" {
@@ -164,22 +190,7 @@ fn naming_looks_valid(rel: &str) -> bool {
     } else if in_area(rel, "Scans") {
         matches!(e.as_str(), "jpg" | "webp" | "7z" | "zip")
     } else {
-        name.starts_with('[')
-            && (matches!(
-                e.as_str(),
-                "mkv"
-                    | "mka"
-                    | "mp4"
-                    | "ass"
-                    | "png"
-                    | "7z"
-                    | "zip"
-                    | "flac"
-                    | "m4a"
-                    | "eac3"
-                    | "ac3"
-                    | "dts"
-            ))
+        NORMAL_FILE_NAME.is_match(name) || SPECIAL_FILE_NAME.is_match(name)
     }
 }
 fn base_file_checks(_p: &Path, rel: &str, size: u64, issues: &mut Vec<Issue>) {
@@ -218,6 +229,58 @@ fn validate_virtual(r: &mut Report) {
     let items = r.files.clone();
     for f in items {
         base_file_checks(Path::new(&f.path), &f.path, f.size, &mut r.issues)
+    }
+}
+
+fn validate_tree_directories(r: &mut Report, root_name: &str) {
+    let is_series = r.files.iter().all(|file| file.path.contains('/'));
+    if is_series && !SERIES_NAME.is_match(root_name) {
+        r.issues.push(Issue::new(
+            Severity::Warning,
+            "invalid-series-name",
+            root_name,
+            "系列目录名不符合原版 ATI 规则",
+        ));
+    }
+
+    let mut seasons = BTreeSet::new();
+    let mut subdirectories = BTreeSet::new();
+    for file in &r.files {
+        let mut parts = file.path.split('/');
+        let Some(first) = parts.next() else { continue };
+        if is_series {
+            seasons.insert(first.to_owned());
+            if let Some(second) = parts.next()
+                && parts.next().is_some()
+            {
+                subdirectories.insert((first.to_owned(), second.to_owned()));
+            }
+        } else if file.path.matches('/').count() >= 1 {
+            subdirectories.insert((root_name.to_owned(), first.to_owned()));
+        }
+    }
+    if !is_series {
+        seasons.insert(root_name.to_owned());
+    }
+    for season in seasons {
+        if !SEASON_NAME.is_match(&season) {
+            r.issues.push(Issue::new(
+                Severity::Warning,
+                "invalid-season-name",
+                season,
+                "季度目录名不符合原版 ATI 规则",
+            ));
+        }
+    }
+    for (season, directory) in subdirectories {
+        if !matches!(directory.as_str(), "CDs" | "Scans" | "SPs") {
+            r.issues.push(Issue::new(
+                Severity::Warning,
+                "invalid-directory-name",
+                format!("{season}/{directory}"),
+                "子目录名不符合原版 ATI 规则",
+            ));
+        }
     }
 }
 
@@ -402,41 +465,7 @@ fn validate_directory_names(root: &Path, r: &mut Report) {
         .file_name()
         .map(|x| x.to_string_lossy())
         .unwrap_or_default();
-    let direct_files = fs::read_dir(root)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .any(|e| e.path().is_file());
-    if !direct_files && !root_name.starts_with('[') {
-        r.issues.push(Issue::new(
-            Severity::Warning,
-            "invalid-series-name",
-            root_name.to_string(),
-            "系列目录名通常应以 [组名] 开头",
-        ));
-    }
-    let mut dirs = BTreeSet::new();
-    for f in &r.files {
-        let parts = f.path.split('/').collect::<Vec<_>>();
-        for n in parts.iter().take(parts.len().saturating_sub(1)) {
-            dirs.insert((*n).to_string());
-        }
-    }
-    for d in dirs {
-        let leaf = d.rsplit('/').next().unwrap_or(&d);
-        if leaf == "CDs" || leaf == "Scans" || leaf == "SPs" {
-            continue;
-        }
-        if !direct_files && !leaf.starts_with('[') && !d.contains('/') {
-            r.issues.push(Issue::new(
-                Severity::Warning,
-                "invalid-season-name",
-                d,
-                "季度目录名通常应为 [组名] 标题 [规格]",
-            ));
-        }
-    }
+    validate_tree_directories(r, &root_name);
 }
 fn check_ass_summary(r: &mut Report) {
     for w in &r.ass.style_warnings {
@@ -465,11 +494,12 @@ fn duplicates_by_size(r: &mut Report, with_crc: bool) {
         if files.len() < 2 {
             continue;
         }
+        r.duplicate_candidates += 1;
         if with_crc && r.kind == "directory" {
             let mut crc_groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
             for rel in files {
                 let p = Path::new(&r.input).join(&rel);
-                if let Ok(crc) = crc32c_file(&p) {
+                if let Ok(crc) = crc32_file(&p) {
                     crc_groups.entry(crc).or_default().push(rel)
                 }
             }
@@ -477,7 +507,7 @@ fn duplicates_by_size(r: &mut Report, with_crc: bool) {
                 if fs.len() > 1 {
                     r.duplicates.push(DuplicateGroup {
                         size,
-                        crc32c: Some(crc),
+                        crc32: Some(crc),
                         files: fs,
                     })
                 }
@@ -485,7 +515,7 @@ fn duplicates_by_size(r: &mut Report, with_crc: bool) {
         } else {
             r.duplicates.push(DuplicateGroup {
                 size,
-                crc32c: None,
+                crc32: None,
                 files,
             })
         }
@@ -515,4 +545,45 @@ pub fn compare_torrents(a: &Path, b: &Path) -> Result<String, String> {
         out.push_str(&format!("+ {p} ({})\n", human_size(*s)));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vcb_studio_file_names_follow_original_rules() {
+        assert!(naming_looks_valid(
+            "[VCB-Studio] Saki/[VCB-Studio] Saki [01][Hi10p_1080p][x264_flac].mkv"
+        ));
+        assert!(!naming_looks_valid(
+            "[U2-Rip] Saki/[U2-Rip] Saki [01][Hi10p_720p][x264_flac].mkv"
+        ));
+    }
+
+    #[test]
+    fn series_tree_checks_each_season_name() {
+        let mut report = Report {
+            files: vec![
+                FileEntry {
+                    path: "[VCB-Studio] Good [Hi10p_1080p]/SPs/x.mkv".into(),
+                    ..Default::default()
+                },
+                FileEntry {
+                    path: "[U2-Rip] Bad [Hi10p_720p]/SPs/y.mkv".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        validate_tree_directories(&mut report, "[VCB-Studio] Collection");
+        assert_eq!(
+            report
+                .issues
+                .iter()
+                .filter(|issue| issue.code == "invalid-season-name")
+                .count(),
+            1
+        );
+    }
 }

@@ -422,7 +422,7 @@ impl AtiApp {
                 self.current_path.set_text(&path.display().to_string());
                 self.info
                     .set_text(if torrent_mode { "Tracker" } else { "Fonts" });
-                self.compare.set_visible(!report.duplicates.is_empty());
+                self.compare.set_visible(report.duplicate_candidates > 0);
                 self.tree.set_visible(torrent_mode);
                 self.fix_cue.set_enabled(!torrent_mode);
                 self.category.set_collection(categories(&report));
@@ -560,6 +560,17 @@ impl AtiApp {
     fn show_duplicates(&self) {
         let state = self.state.borrow();
         let Some(report) = &state.report else { return };
+        if report.duplicates.is_empty() {
+            nwg::modal_info_message(
+                &self.window,
+                "重复文件检查",
+                &format!(
+                    "发现 {} 组同大小、同扩展名候选。\nCRC32 内容校验后，没有发现实际重复文件。",
+                    report.duplicate_candidates
+                ),
+            );
+            return;
+        }
         let body = report
             .duplicates
             .iter()
@@ -567,15 +578,28 @@ impl AtiApp {
                 format!(
                     "{} / {}\n{}",
                     human_size(group.size),
-                    group
-                        .crc32c
-                        .map_or("CRC 未计算".into(), |crc| format!("CRC32C {crc:08X}")),
+                    group.crc32.map_or(
+                        "种子中无法校验内容，仅按大小与扩展名预筛".into(),
+                        |crc| { format!("CRC32 {crc:08X}") }
+                    ),
                     group.files.join("\n")
                 )
             })
             .collect::<Vec<_>>()
             .join("\n\n");
-        nwg::modal_info_message(&self.window, "重复文件", &body);
+        let summary = if report.kind == "torrent" {
+            format!(
+                "种子不包含文件内容，以下 {} 组只能按大小和扩展名预筛，不能确认内容相同。\n\n{body}",
+                report.duplicate_candidates
+            )
+        } else {
+            format!(
+                "{} 组候选中确认 {} 组内容相同。\n\n{body}",
+                report.duplicate_candidates,
+                report.duplicates.len()
+            )
+        };
+        nwg::modal_info_message(&self.window, "重复文件检查", &summary);
     }
 
     fn show_tree(&self) {

@@ -68,12 +68,12 @@ pub struct FileEntry {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct DuplicateGroup {
     pub size: u64,
-    #[serde(serialize_with = "serialize_crc32c")]
-    pub crc32c: Option<u32>,
+    #[serde(serialize_with = "serialize_crc32")]
+    pub crc32: Option<u32>,
     pub files: Vec<String>,
 }
 
-fn serialize_crc32c<S>(value: &Option<u32>, serializer: S) -> Result<S::Ok, S::Error>
+fn serialize_crc32<S>(value: &Option<u32>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
@@ -97,6 +97,7 @@ pub struct Report {
     pub torrent: Option<TorrentMeta>,
     pub files: Vec<FileEntry>,
     pub issues: Vec<Issue>,
+    pub duplicate_candidates: usize,
     pub duplicates: Vec<DuplicateGroup>,
     pub ass: AssSummary,
 }
@@ -129,6 +130,7 @@ impl Report {
             torrent: &'a Option<TorrentMeta>,
             files: &'a [FileEntry],
             issues: &'a [Issue],
+            duplicate_candidates: usize,
             duplicates: &'a [DuplicateGroup],
             ass: &'a AssSummary,
         }
@@ -143,6 +145,7 @@ impl Report {
             torrent: &self.torrent,
             files: &self.files,
             issues: &self.issues,
+            duplicate_candidates: self.duplicate_candidates,
             duplicates: &self.duplicates,
             ass: &self.ass,
         };
@@ -203,11 +206,18 @@ impl fmt::Display for Report {
                     f,
                     "  {} bytes / {}: {}",
                     d.size,
-                    d.crc32c
-                        .map_or("未计算 CRC".into(), |x| format!("CRC32C {x:08X}")),
+                    d.crc32
+                        .map_or("仅按大小预筛".into(), |x| format!("CRC32 {x:08X}")),
                     d.files.join(" | ")
                 )?;
             }
+        }
+        if self.duplicate_candidates > 0 && self.duplicates.is_empty() {
+            writeln!(
+                f,
+                "\n重复文件检查: {} 组候选经 CRC32 校验后均不重复",
+                self.duplicate_candidates
+            )?;
         }
         if !self.ass.used_fonts.is_empty() {
             writeln!(f, "\nASS 使用字体: {}", self.ass.used_fonts.join(", "))?;
@@ -226,14 +236,14 @@ mod tests {
             input: "a\"b\n中".into(),
             duplicates: vec![DuplicateGroup {
                 size: 1,
-                crc32c: Some(0xabcd),
+                crc32: Some(0xabcd),
                 files: vec!["x\\y".into()],
             }],
             ..Default::default()
         };
         let value: serde_json::Value = serde_json::from_str(&report.to_json()).unwrap();
         assert_eq!(value["input"], "a\"b\n中");
-        assert_eq!(value["duplicates"][0]["crc32c"], "0000ABCD");
+        assert_eq!(value["duplicates"][0]["crc32"], "0000ABCD");
         assert_eq!(value["duplicates"][0]["files"][0], "x\\y");
     }
 }

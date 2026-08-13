@@ -36,23 +36,18 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
     Sha1::digest(data).into()
 }
 
-pub fn crc32c_file(path: &Path) -> io::Result<u32> {
+pub fn crc32_file(path: &Path) -> io::Result<u32> {
     let mut f = File::open(path)?;
-    let mut crc = !0u32;
+    let mut hasher = crc32fast::Hasher::new();
     let mut buf = [0u8; 65536];
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        for &b in &buf[..n] {
-            crc ^= b as u32;
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ (0x82F63B78u32 & (0u32.wrapping_sub(crc & 1)));
-            }
-        }
+        hasher.update(&buf[..n]);
     }
-    Ok(!crc)
+    Ok(hasher.finalize())
 }
 
 pub fn url_encode(s: &str) -> String {
@@ -101,15 +96,8 @@ mod tests {
         );
     }
     #[test]
-    fn crc32c_vector() {
-        let mut crc = !0u32;
-        for b in b"123456789" {
-            crc ^= *b as u32;
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ (0x82F63B78 & 0u32.wrapping_sub(crc & 1));
-            }
-        }
-        assert_eq!(!crc, 0xE3069283);
+    fn crc32_vector() {
+        assert_eq!(crc32fast::hash(b"123456789"), 0xCBF43926);
     }
     #[test]
     fn url_encoding_preserves_unreserved_characters() {

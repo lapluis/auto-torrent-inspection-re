@@ -31,7 +31,7 @@ SeriesDir
 | FLAC 压缩率、Hi-Res | `FlacData.cs` | STREAMINFO 解析 |
 | PNG 压缩信息 | `PngData.cs` | IHDR 尺寸和位深 |
 | ASS 字体、Style、mod tag | `AssCheck.cs` | `src/ass.rs` |
-| 重复文件 | `FormFileDup.cs` | 大小+扩展名预筛、CRC32C 确认 |
+| 重复文件 | `FormFileDup.cs` | 大小+扩展名预筛、标准 CRC32 确认 |
 | 显示全部/分类 | WinForms 控件 | 完整 JSON 文件清单 + issue 过滤能力 |
 | 桌面操作 | WinForms | 零依赖 Win32 拖放报告窗口；独立 Windows 子系统 `ati.exe` |
 
