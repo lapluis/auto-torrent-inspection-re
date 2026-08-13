@@ -10,11 +10,20 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
 };
+use windows_sys::Win32::UI::{
+    HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext},
+    WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        SetWindowPos,
+    },
+};
 
 const SIDEBAR: i32 = 174;
 const MARGIN: i32 = 12;
 const PATH_HEIGHT: i32 = 30;
 const STATUS_HEIGHT: i32 = 24;
+// 12 logical pixels is the 96-DPI pixel height of the standard 9-point Windows UI font.
+const UI_FONT_HEIGHT: u32 = 12;
 
 const WM_NOTIFY: u32 = 0x004e;
 const NM_CUSTOMDRAW: u32 = (-12_i32) as u32;
@@ -292,22 +301,64 @@ impl AtiApp {
         let list_y = MARGIN + PATH_HEIGHT;
         let list_height = (height - list_y - STATUS_HEIGHT - MARGIN).max(160);
 
+        self.current_path.set_position(content_x, MARGIN);
         self.current_path
             .set_size(content_width as u32, PATH_HEIGHT as u32);
         self.results.set_position(content_x, list_y);
         self.results
             .set_size(content_width as u32, list_height as u32);
-        self.results
-            .set_column_width(0, (content_width * 30 / 100).max(120) as isize);
-        self.results.set_column_width(
-            1,
-            (content_width - content_width * 30 / 100 - 92).max(140) as isize,
-        );
-        self.results.set_column_width(2, 92);
+        self.align_content_right_edges();
+        self.fit_result_columns();
 
         let bottom = (height - STATUS_HEIGHT - 68).max(290);
         self.show_all.set_position(MARGIN, bottom);
         self.fix_cue.set_position(MARGIN, bottom + 28);
+    }
+
+    fn align_content_right_edges(&self) {
+        let (Some(path_hwnd), Some(list_hwnd)) =
+            (self.current_path.handle.hwnd(), self.results.handle.hwnd())
+        else {
+            return;
+        };
+        let mut path_rect = windows_sys::Win32::Foundation::RECT::default();
+        let mut list_rect = windows_sys::Win32::Foundation::RECT::default();
+        unsafe {
+            if GetWindowRect(path_hwnd.cast(), &mut path_rect) == 0
+                || GetWindowRect(list_hwnd.cast(), &mut list_rect) == 0
+            {
+                return;
+            }
+            // ListView::set_size treats its size as a client-area size, while TextInput::set_size
+            // treats it as an outer size. Match their physical right edges after both are laid out.
+            SetWindowPos(
+                path_hwnd.cast(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                list_rect.right - path_rect.left,
+                path_rect.bottom - path_rect.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn fit_result_columns(&self) {
+        let Some(hwnd) = self.results.handle.hwnd() else {
+            return;
+        };
+        let mut client = windows_sys::Win32::Foundation::RECT::default();
+        // Column widths are raw ListView pixels, so derive them from its physical client area.
+        let client_width = unsafe {
+            if GetClientRect(hwnd.cast(), &mut client) == 0 {
+                return;
+            }
+            client.right - client.left
+        };
+        let widths = result_column_widths(client_width, nwg::scale_factor());
+        for (index, width) in widths.into_iter().enumerate() {
+            self.results.set_column_width(index, width);
+        }
     }
 
     fn set_loaded(&self, loaded: bool) {
@@ -452,6 +503,8 @@ impl AtiApp {
             colors.push((background, foreground));
         }
         self.state.borrow_mut().row_colors = colors;
+        // A vertical scrollbar can change the ListView client width after rows are inserted.
+        self.fit_result_columns();
         self.results.set_redraw(true);
         self.results.invalidate();
 
@@ -556,6 +609,15 @@ fn build_button(
         .build(button)
 }
 
+fn result_column_widths(client_width: i32, scale_factor: f64) -> [isize; 3] {
+    let available = client_width.max(3);
+    let path = (available * 30 / 100).max(1);
+    let desired_size = (92.0 * scale_factor).round() as i32;
+    let size = desired_size.clamp(1, (available - path - 1).max(1));
+    let name = (available - path - size).max(1);
+    [path as isize, name as isize, size as isize]
+}
+
 fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or((".", path))
 }
@@ -618,8 +680,19 @@ fn issue_color(issue: Option<&Issue>) -> (u32, u32) {
 }
 
 pub fn run(initial_path: Option<PathBuf>) -> Result<(), String> {
+    // NWG models coordinates using the system DPI. Declaring system awareness prevents Windows
+    // from applying a second layer of DPI virtualization to those already-scaled coordinates.
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+    }
     nwg::init().map_err(|error| error.to_string())?;
-    nwg::Font::set_global_family("Microsoft YaHei UI").map_err(|error| error.to_string())?;
+    let mut ui_font = nwg::Font::default();
+    nwg::Font::builder()
+        .family("Microsoft YaHei UI")
+        .size_absolute(UI_FONT_HEIGHT)
+        .build(&mut ui_font)
+        .map_err(|error| error.to_string())?;
+    nwg::Font::set_global_default(Some(ui_font));
     let _app = AtiApp::build(initial_path).map_err(|error| error.to_string())?;
     nwg::dispatch_thread_events();
     Ok(())
@@ -627,4 +700,22 @@ pub fn run(initial_path: Option<PathBuf>) -> Result<(), String> {
 
 pub fn show_error(message: &str) {
     nwg::error_message("ATI", message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::result_column_widths;
+
+    #[test]
+    fn result_columns_fill_client_width_at_scaled_dpi() {
+        let widths = result_column_widths(843, 1.5);
+        assert_eq!(widths, [252, 453, 138]);
+        assert_eq!(widths.iter().sum::<isize>(), 843);
+    }
+
+    #[test]
+    fn result_columns_do_not_overflow_a_tiny_client() {
+        let widths = result_column_widths(3, 1.5);
+        assert_eq!(widths, [1, 1, 1]);
+    }
 }
