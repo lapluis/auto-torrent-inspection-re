@@ -16,7 +16,8 @@ export component MainWindow inherits Window {
     min-height: 360px;
     default-font-family: "Microsoft YaHei UI";
 
-    in-out property <string> window-title: "Auto Torrent Inspection (Rust / Slint)";
+    in-out property <string> window-title: "Auto Torrent Inspection";
+    in-out property <string> current-path: "未载入目录或种子";
     in-out property <[ResultRow]> rows;
     in-out property <[string]> categories: ["全部"];
     in-out property <int> category-index: 0;
@@ -97,6 +98,31 @@ export component MainWindow inherits Window {
 
             VerticalLayout {
                 spacing: 0px;
+
+                Rectangle {
+                    height: 38px;
+                    background: #f3f5f8;
+                    border-width: 0px;
+
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 8px;
+
+                        Text {
+                            text: "当前路径:";
+                            color: #58616d;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.current-path;
+                            color: #20242a;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
 
                 Rectangle {
                     height: 37px;

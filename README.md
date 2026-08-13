@@ -18,7 +18,7 @@
 
 ```powershell
 cargo build --release
-# 双击 target\release\ati.exe 打开桌面界面，也可把目录/torrent 拖到 exe 上
+# 双击 target\release\ati.exe 打开桌面界面，也可把目录/torrent 拖到窗口或 exe 上
 target\release\ati-cli.exe "D:\path\to\release"
 target\release\ati-cli.exe --json "D:\path\to\file.torrent"
 target\release\ati-cli.exe compare old.torrent new.torrent

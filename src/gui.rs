@@ -5,6 +5,7 @@ use crate::{
     util::human_size,
 };
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageLevel};
+use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 use slint::{Color, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
@@ -49,7 +50,7 @@ fn foreground(background: Color) -> Color {
 }
 
 fn split_path(path: &str) -> (&str, &str) {
-    path.rsplit_once('/').unwrap_or(("", path))
+    path.rsplit_once('/').unwrap_or((".", path))
 }
 
 fn category_matches(path: &str, category: &str) -> bool {
@@ -174,7 +175,8 @@ fn inspect_current(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             ui.set_torrent_mode(torrent_mode);
             ui.set_has_duplicates(has_duplicates);
             ui.set_loaded(true);
-            ui.set_window_title(format!("Auto Torrent Inspection (Rust / Slint) — {title}").into());
+            ui.set_current_path(path.display().to_string().into());
+            ui.set_window_title(format!("Auto Torrent Inspection — {title}").into());
             state.borrow_mut().report = Some(report);
             update_rows(ui, &state.borrow());
         }
@@ -271,11 +273,29 @@ fn show_tree(state: &AppState) {
 }
 
 pub fn run(initial_path: Option<PathBuf>) -> Result<(), String> {
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .select()
+        .map_err(|error| error.to_string())?;
     let ui = MainWindow::new().map_err(|error| error.to_string())?;
     let state = Rc::new(RefCell::new(AppState {
         current_path: initial_path,
         report: None,
     }));
+
+    {
+        let weak = ui.as_weak();
+        let state = state.clone();
+        ui.window().on_winit_window_event(move |_, event| {
+            if let WindowEvent::DroppedFile(path) = event {
+                state.borrow_mut().current_path = Some(path.clone());
+                if let Some(ui) = weak.upgrade() {
+                    inspect_current(&ui, &state);
+                }
+            }
+            EventResult::Propagate
+        });
+    }
 
     {
         let weak = ui.as_weak();
@@ -347,7 +367,7 @@ pub fn run(initial_path: Option<PathBuf>) -> Result<(), String> {
 pub fn show_error(message: &str) {
     MessageDialog::new()
         .set_level(MessageLevel::Error)
-        .set_title("ATI Rust")
+        .set_title("ATI")
         .set_description(message)
         .set_buttons(MessageButtons::Ok)
         .show();
