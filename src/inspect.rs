@@ -1,6 +1,6 @@
 use crate::{
-    ass, eac_log,
-    model::{AssSummary, DuplicateGroup, FileEntry, Issue, Report, Severity},
+    ass, eac_log, font,
+    model::{AssSummary, AudioInfo, DuplicateGroup, FileEntry, Issue, Report, Severity},
     torrent,
     util::{crc32_file, decode_text, human_size},
     xld_log,
@@ -60,33 +60,104 @@ fn inspect_torrent(path: &Path) -> Result<Report, String> {
     validate_virtual(&mut r);
     let torrent_name = r.torrent.as_ref().map(|meta| meta.name.clone()).unwrap();
     validate_tree_directories(&mut r, &torrent_name);
+    check_torrent_rules(&mut r, path);
     check_trackers(&mut r);
+    crate::layout::check(path, &mut r);
     duplicates_by_size(&mut r, false);
     Ok(r)
 }
 
-fn check_trackers(r: &mut Report) {
+fn check_torrent_rules(r: &mut Report, path: &Path) {
     let Some(t) = &r.torrent else { return };
-    let actual = t
-        .trackers
-        .iter()
-        .flatten()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    if actual != DEFAULT_TRACKERS {
-        r.issues.push(Issue::new(
-            Severity::Warning,
-            "tracker-list",
+    let mut pending = Vec::new();
+    if t.protocol != "v1" {
+        pending.push(Issue::new(
+            Severity::Error,
+            "torrent-protocol",
             r.input.clone(),
-            "Tracker 列表与原版 config.json 默认列表不同",
+            format!("只允许 BitTorrent V1，检测到 {}", t.protocol),
+        ));
+    }
+    if !t.paths_sorted {
+        pending.push(Issue::new(
+            Severity::Error,
+            "torrent-path-order",
+            r.input.clone(),
+            "种子文件没有按完整路径排序",
+        ));
+    }
+    if !t.names_utf8 {
+        pending.push(Issue::new(
+            Severity::Error,
+            "torrent-path-encoding",
+            r.input.clone(),
+            "种子名或路径名不是 UTF-8",
         ));
     }
     if t.private {
-        r.issues.push(Issue::new(
-            Severity::Info,
+        pending.push(Issue::new(
+            Severity::Error,
             "private-torrent",
             r.input.clone(),
-            "这是私有种子",
+            "发布种子必须是 public torrent",
+        ));
+    }
+    if !matches!(t.piece_length, 4_194_304 | 8_388_608 | 16_777_216) {
+        pending.push(Issue::new(
+            Severity::Warning,
+            "torrent-piece-size",
+            r.input.clone(),
+            format!(
+                "区块大小为 {} KiB；规范通常使用 4/8/16 MiB",
+                t.piece_length / 1024
+            ),
+        ));
+    }
+    if !t.announce_matches_first_tracker {
+        pending.push(Issue::new(
+            Severity::Error,
+            "torrent-announce",
+            r.input.clone(),
+            "announce 与 announce-list 的首个 Tracker 不一致",
+        ));
+    }
+    if !t.piece_hashes_valid {
+        pending.push(Issue::new(
+            Severity::Error,
+            "torrent-piece-hashes",
+            r.input.clone(),
+            "pieces 哈希数量与文件总大小和区块大小不一致",
+        ));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    static VERSIONED_TORRENT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\.v[1-9][0-9]*\.torrent$").unwrap());
+    if !VERSIONED_TORRENT.is_match(file_name) {
+        pending.push(Issue::new(
+            Severity::Error,
+            "torrent-file-version",
+            file_name,
+            "种子文件名末尾必须含版本号，如 .v1.torrent",
+        ));
+    }
+    r.issues.extend(pending);
+}
+
+fn check_trackers(r: &mut Report) {
+    let Some(t) = &r.torrent else { return };
+    let expected = DEFAULT_TRACKERS
+        .iter()
+        .map(|tracker| vec![(*tracker).to_string()])
+        .collect::<Vec<_>>();
+    if t.trackers != expected {
+        r.issues.push(Issue::new(
+            Severity::Error,
+            "tracker-list",
+            r.input.clone(),
+            "Tracker 列表与现行制种规范不一致",
         ));
     }
 }
@@ -123,6 +194,7 @@ fn inspect_dir(path: &Path, deep: bool) -> Result<Report, String> {
             path: rel.clone(),
             size,
             details: Vec::new(),
+            audio: None,
         };
         base_file_checks(&p, &rel, size, &mut r.issues);
         if deep && size > 0 {
@@ -131,6 +203,7 @@ fn inspect_dir(path: &Path, deep: bool) -> Result<Report, String> {
         r.files.push(entry);
     }
     validate_directory_names(path, &mut r);
+    crate::layout::check(path, &mut r);
     check_ass_summary(&mut r);
     duplicates_by_size(&mut r, deep);
     Ok(r)
@@ -186,10 +259,13 @@ fn naming_looks_valid(rel: &str) -> bool {
     if in_area(rel, "CDs") {
         matches!(
             e.as_str(),
-            "mkv" | "mp4" | "flac" | "wv" | "m4a" | "mp3" | "cue" | "log" | "jpg" | "webp"
+            "mkv" | "mp4" | "flac" | "wv" | "m4a" | "mp3" | "cue" | "log" | "jpg" | "webp" | "png"
         )
     } else if in_area(rel, "Scans") {
-        matches!(e.as_str(), "jpg" | "webp" | "7z" | "zip")
+        matches!(e.as_str(), "jpg" | "webp" | "png" | "7z" | "zip" | "epub")
+    } else if e == "mka" {
+        // 外挂音轨沿用对应 MKV 的完整文件名，由布局检查确认二者配对。
+        true
     } else {
         NORMAL_FILE_NAME.is_match(name) || SPECIAL_FILE_NAME.is_match(name)
     }
@@ -334,13 +410,33 @@ fn deep_file_checks(
     match e.as_str() {
         "cue" => check_cue(p, rel, entry, issues),
         "flac" => check_flac(p, rel, entry, issues),
-        "png" => check_png(p, entry, issues, rel),
+        "png" | "jpg" | "jpeg" | "webp" => check_image(p, entry, issues, rel),
         "log" => check_log(p, rel, entry, issues),
         "ass" => {
-            if let Err(err) = ass::inspect(p, ass_summary) {
+            if let Err(err) = ass::inspect(p, rel, ass_summary, issues) {
                 issues.push(Issue::new(Severity::Warning, "ass-read", rel, err))
             }
         }
+        "7z" | "zip"
+            if rel.rsplit('/').next().is_some_and(|name| {
+                name.to_ascii_lowercase().contains("[fonts]")
+                    || name.to_ascii_lowercase().contains("font")
+            }) =>
+        {
+            check_font_package(p, rel, ass_summary, issues)
+        }
+        "mkv" | "mka" => match crate::media::inspect(p, rel) {
+            Ok((details, media_issues)) => {
+                entry.details.extend(details);
+                issues.extend(media_issues);
+            }
+            Err(error) => issues.push(Issue::new(
+                Severity::Error,
+                "matroska-read",
+                rel,
+                format!("无法解析 Matroska 元数据: {error}"),
+            )),
+        },
         _ => match check_signature(p) {
             Ok(false) => issues.push(Issue::new(
                 Severity::Error,
@@ -351,6 +447,39 @@ fn deep_file_checks(
             Err(e) => issues.push(Issue::new(Severity::Warning, "file-read", rel, e)),
             _ => {}
         },
+    }
+}
+
+fn check_font_package(path: &Path, rel: &str, summary: &mut AssSummary, issues: &mut Vec<Issue>) {
+    match font::inspect_package(path) {
+        Ok(package) => {
+            summary.packaged_fonts.extend(package.names);
+            if package.files == 0 {
+                issues.push(Issue::new(
+                    Severity::Error,
+                    "font-package-empty",
+                    rel,
+                    "字体包中没有 TTF/OTF/TTC/OTC 字体",
+                ));
+            }
+            if !package.nested_paths.is_empty() {
+                issues.push(Issue::new(
+                    Severity::Error,
+                    "font-package-directory",
+                    rel,
+                    "字体打包时不应包含目录",
+                ));
+            }
+            if ext(path) == "zip" {
+                issues.push(Issue::new(
+                    Severity::Warning,
+                    "font-package-format",
+                    rel,
+                    "现行规范要求字体包使用 7Z",
+                ));
+            }
+        }
+        Err(error) => issues.push(Issue::new(Severity::Error, "font-package-read", rel, error)),
     }
 }
 fn check_log(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
@@ -442,11 +571,53 @@ fn check_cue(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>
         .push(if has_bom { "UTF-8 BOM" } else { "UTF-8" }.into());
     let text = decode_text(&bytes, None);
     for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.to_ascii_uppercase().starts_with("REM COMMENT")
+            || trimmed.to_ascii_uppercase().starts_with("COMMENT ")
+        {
+            issues.push(Issue::new(
+                Severity::Error,
+                "cue-comment",
+                rel,
+                "CUE 应删除 comment 和可能透露放流者信息的条目",
+            ));
+            break;
+        }
+    }
+    let mut last_index = None;
+    for line in text.lines() {
+        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() >= 3 && fields[0].eq_ignore_ascii_case("INDEX") {
+            match parse_cue_index(fields[2]) {
+                Some(index) if last_index.is_none_or(|last| index > last) => {
+                    last_index = Some(index)
+                }
+                Some(_) => issues.push(Issue::new(
+                    Severity::Error,
+                    "cue-index-order",
+                    rel,
+                    "CUE 的 INDEX 时间点没有严格递增",
+                )),
+                None => issues.push(Issue::new(
+                    Severity::Error,
+                    "cue-index-format",
+                    rel,
+                    format!("无效的 CUE INDEX 时间点: {}", fields[2]),
+                )),
+            }
+        }
+    }
+    let mut referenced_audio = BTreeSet::new();
+    for line in text.lines() {
         let upper = line.to_ascii_uppercase();
         if let Some(pos) = upper.find("FILE \"") {
             let rest = &line[pos + 6..];
             if let Some(end) = rest.find('"') {
-                let target = p.parent().unwrap_or(Path::new("")).join(&rest[..end]);
+                let reference = &rest[..end];
+                let target = p.parent().unwrap_or(Path::new("")).join(reference);
+                if matches!(ext(&target).as_str(), "flac" | "wv") {
+                    referenced_audio.insert(reference.to_ascii_lowercase());
+                }
                 if !target.exists() {
                     issues.push(Issue::new(
                         Severity::Error,
@@ -458,11 +629,70 @@ fn check_cue(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>
             }
         }
     }
+    if referenced_audio.len() != 1 {
+        issues.push(Issue::new(
+            Severity::Error,
+            "cue-audio-layout",
+            rel,
+            format!(
+                "整轨 CUE 应引用且仅引用一个 FLAC/WavPack 文件，实际为 {} 个",
+                referenced_audio.len()
+            ),
+        ));
+    }
 }
+
+fn parse_cue_index(value: &str) -> Option<u64> {
+    let mut fields = value.split(':');
+    let minutes = fields.next()?.parse::<u64>().ok()?;
+    let seconds = fields.next()?.parse::<u64>().ok()?;
+    let frames = fields.next()?.parse::<u64>().ok()?;
+    if fields.next().is_some() || seconds >= 60 || frames >= 75 {
+        return None;
+    }
+    Some((minutes * 60 + seconds) * 75 + frames)
+}
+
+fn cue_references_audio(cue: &Path, audio_name: &str) -> bool {
+    let Ok(bytes) = fs::read(cue) else {
+        return false;
+    };
+    let text = decode_text(&bytes, None);
+    text.lines().any(|line| {
+        let upper = line.to_ascii_uppercase();
+        let Some(pos) = upper.find("FILE \"") else {
+            return false;
+        };
+        let rest = &line[pos + 6..];
+        let Some(end) = rest.find('"') else {
+            return false;
+        };
+        Path::new(&rest[..end])
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(audio_name))
+    })
+}
+
+fn has_cue_for_audio(audio: &Path) -> bool {
+    let Some(parent) = audio.parent() else {
+        return false;
+    };
+    let Some(audio_name) = audio.file_name().map(|name| name.to_string_lossy()) else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+    entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| ext(path) == "cue")
+        .any(|cue| cue_references_audio(&cue, &audio_name))
+}
+
 fn check_flac(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
-    let Ok(mut f) = File::open(p) else { return };
-    let mut head = [0u8; 42];
-    if f.read_exact(&mut head).is_err() || &head[..4] != b"fLaC" {
+    let Ok(data) = fs::read(p) else { return };
+    if data.len() < 42 || &data[..4] != b"fLaC" {
         issues.push(Issue::new(
             Severity::Error,
             "invalid-signature",
@@ -471,16 +701,75 @@ fn check_flac(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue
         ));
         return;
     }
-    if head[4] & 0x7f != 0 || u32::from_be_bytes([0, head[5], head[6], head[7]]) != 34 {
+    if data[4] & 0x7f != 0 || u32::from_be_bytes([0, data[5], data[6], data[7]]) != 34 {
         return;
     }
-    let x = u64::from_be_bytes(head[18..26].try_into().unwrap());
+    let x = u64::from_be_bytes(data[18..26].try_into().unwrap());
     let rate = (x >> 44) & 0xfffff;
     let channels = ((x >> 41) & 7) + 1;
     let bits = ((x >> 36) & 31) + 1;
     let samples = x & 0xfffffffff;
     let raw = channels * bits / 8 * samples;
-    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let size = data.len() as u64;
+    let mut at = 4usize;
+    let mut has_picture = false;
+    let mut tags = Vec::new();
+    while at + 4 <= data.len() {
+        let header = data[at];
+        let kind = header & 0x7f;
+        let length = ((data[at + 1] as usize) << 16)
+            | ((data[at + 2] as usize) << 8)
+            | data[at + 3] as usize;
+        at += 4;
+        let Some(block) = data.get(at..at.saturating_add(length)) else {
+            break;
+        };
+        if kind == 6 {
+            has_picture = true;
+        } else if kind == 4 {
+            tags.extend(flac_tag_keys(block));
+        }
+        at += length;
+        if header & 0x80 != 0 {
+            break;
+        }
+    }
+    let whole_track = has_cue_for_audio(p);
+    entry.audio = Some(AudioInfo {
+        sample_rate: rate,
+        bits_per_sample: bits,
+        channels,
+        has_picture,
+        whole_track,
+        tags: tags.clone(),
+    });
+    if rel.split('/').any(|part| part == "CDs") {
+        let album = rel
+            .split('/')
+            .find(|part| part.contains("bit_") && part.contains("kHz"));
+        if let Some(album) = album
+            && let Some((declared_bits, declared_rate)) = parse_hires_album(album)
+            && (bits != declared_bits || rate != declared_rate * 1000)
+        {
+            issues.push(Issue::new(
+                Severity::Error,
+                "cd-hires-mismatch",
+                rel,
+                format!(
+                    "目录声明 {declared_bits}bit_{declared_rate}kHz，实际为 {bits}bit_{}kHz",
+                    rate / 1000
+                ),
+            ));
+        }
+        if whole_track && !tags.is_empty() {
+            issues.push(Issue::new(
+                Severity::Error,
+                "cd-image-metadata",
+                rel,
+                format!("整轨音频必须删除所有 metadata，发现: {}", tags.join(", ")),
+            ));
+        }
+    }
     if raw > 0 {
         let ratio = size as f64 / raw as f64;
         entry.details.push(format!(
@@ -502,25 +791,94 @@ fn check_flac(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue
         entry.details.push("Hi-Res".into());
     }
 }
-fn check_png(p: &Path, entry: &mut FileEntry, issues: &mut Vec<Issue>, rel: &str) {
+
+fn le_u32(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let (head, tail) = bytes.split_at_checked(4)?;
+    Some((u32::from_le_bytes(head.try_into().ok()?), tail))
+}
+
+fn flac_tag_keys(mut block: &[u8]) -> Vec<String> {
+    let Some((vendor_len, rest)) = le_u32(block) else {
+        return Vec::new();
+    };
+    block = rest.get(vendor_len as usize..).unwrap_or_default();
+    let Some((count, mut rest)) = le_u32(block) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for _ in 0..count {
+        let Some((length, tail)) = le_u32(rest) else {
+            break;
+        };
+        let Some((value, tail)) = tail.split_at_checked(length as usize) else {
+            break;
+        };
+        rest = tail;
+        if let Some(equal) = value.iter().position(|byte| *byte == b'=') {
+            keys.push(String::from_utf8_lossy(&value[..equal]).to_string());
+        }
+    }
+    keys
+}
+
+fn parse_hires_album(album: &str) -> Option<(u64, u64)> {
+    static HIRES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\[(?<bits>16|24|32)bit_(?<rate>48|96|192|384)kHz\]").unwrap()
+    });
+    let captures = HIRES.captures(album)?;
+    Some((
+        captures["bits"].parse().ok()?,
+        captures["rate"].parse().ok()?,
+    ))
+}
+fn check_image(p: &Path, entry: &mut FileEntry, issues: &mut Vec<Issue>, rel: &str) {
     match imagesize::size(p) {
         Ok(size) => {
-            let mut header = [0u8; 25];
-            let bit_depth = File::open(p)
-                .and_then(|mut file| file.read_exact(&mut header))
-                .ok()
-                .map(|()| header[24])
-                .map(|depth| format!(" / {depth} bit"))
-                .unwrap_or_default();
+            let bit_depth = if ext(p) == "png" {
+                let mut header = [0u8; 25];
+                File::open(p)
+                    .and_then(|mut file| file.read_exact(&mut header))
+                    .ok()
+                    .map(|()| format!(" / {} bit", header[24]))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             entry
                 .details
                 .push(format!("{}x{}{bit_depth}", size.width, size.height));
+            if ext(p) == "webp" && (size.width > 16_383 || size.height > 16_383) {
+                issues.push(Issue::new(
+                    Severity::Error,
+                    "webp-dimensions",
+                    rel,
+                    "WEBP 最长边不得超过 16383 像素",
+                ));
+            }
+            if rel.ends_with("/Cover.jpg") || rel == "Cover.jpg" {
+                let short = size.width.min(size.height);
+                if short < 750 {
+                    issues.push(Issue::new(
+                        Severity::Error,
+                        "cd-cover-resolution",
+                        rel,
+                        format!("封面图短边仅 {short} 像素，不得小于 750"),
+                    ));
+                } else if short > 2000 {
+                    issues.push(Issue::new(
+                        Severity::Warning,
+                        "cd-cover-resolution",
+                        rel,
+                        format!("封面图短边为 {short} 像素，一般不应超过 2000"),
+                    ));
+                }
+            }
         }
         Err(_) => issues.push(Issue::new(
             Severity::Error,
             "invalid-signature",
             rel,
-            "PNG 文件头无效",
+            "图片文件头无效或格式不受支持",
         )),
     }
 }
@@ -544,6 +902,29 @@ fn check_ass_summary(r: &mut Report) {
             "ASS",
             format!("发现非标准标签: \\{t}"),
         ));
+    }
+    if !r.ass.used_fonts.is_empty() {
+        let packaged = r
+            .ass
+            .packaged_fonts
+            .iter()
+            .map(|name| name.trim().to_lowercase())
+            .collect::<BTreeSet<_>>();
+        let used = r
+            .ass
+            .used_fonts
+            .iter()
+            .map(|name| name.trim().to_lowercase())
+            .collect::<BTreeSet<_>>();
+        r.ass.missing_fonts = used.difference(&packaged).cloned().collect::<Vec<_>>();
+        for name in &r.ass.missing_fonts {
+            r.issues.push(Issue::new(
+                Severity::Error,
+                "font-missing",
+                "Fonts",
+                format!("字体包缺少字幕实际使用的字体: {name}"),
+            ));
+        }
     }
 }
 fn duplicates_by_size(r: &mut Report, with_crc: bool) {
@@ -615,6 +996,7 @@ pub fn compare_torrents(a: &Path, b: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::TorrentMeta;
 
     #[test]
     fn vcb_studio_file_names_follow_original_rules() {
@@ -624,6 +1006,7 @@ mod tests {
         assert!(!naming_looks_valid(
             "[U2-Rip] Saki/[U2-Rip] Saki [01][Hi10p_720p][x264_flac].mkv"
         ));
+        assert!(naming_looks_valid("由对应 MKV 继承名称.mka"));
     }
 
     #[test]
@@ -650,5 +1033,174 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn compliant_torrent_meta() -> TorrentMeta {
+        TorrentMeta {
+            protocol: "v1".into(),
+            paths_sorted: true,
+            names_utf8: true,
+            announce_matches_first_tracker: true,
+            piece_hashes_valid: true,
+            piece_length: 4_194_304,
+            trackers: DEFAULT_TRACKERS
+                .iter()
+                .map(|tracker| vec![(*tracker).to_string()])
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compliant_torrent_hard_rules_are_silent() {
+        let mut report = Report {
+            input: "release.v1.torrent".into(),
+            torrent: Some(compliant_torrent_meta()),
+            ..Default::default()
+        };
+        check_torrent_rules(&mut report, Path::new("release.v1.torrent"));
+        check_trackers(&mut report);
+        assert!(report.issues.is_empty());
+    }
+
+    #[test]
+    fn torrent_hard_rules_report_all_violations() {
+        let mut meta = compliant_torrent_meta();
+        meta.protocol = "hybrid".into();
+        meta.paths_sorted = false;
+        meta.names_utf8 = false;
+        meta.private = true;
+        meta.piece_length = 16_384;
+        meta.announce_matches_first_tracker = false;
+        meta.piece_hashes_valid = false;
+        meta.trackers.clear();
+        let mut report = Report {
+            input: "release.torrent".into(),
+            torrent: Some(meta),
+            ..Default::default()
+        };
+        check_torrent_rules(&mut report, Path::new("release.torrent"));
+        check_trackers(&mut report);
+        let codes = report
+            .issues
+            .iter()
+            .map(|issue| issue.code)
+            .collect::<BTreeSet<_>>();
+        for code in [
+            "torrent-protocol",
+            "torrent-path-order",
+            "torrent-path-encoding",
+            "private-torrent",
+            "torrent-piece-size",
+            "torrent-announce",
+            "torrent-piece-hashes",
+            "torrent-file-version",
+            "tracker-list",
+        ] {
+            assert!(codes.contains(code), "missing {code}");
+        }
+    }
+
+    #[test]
+    fn cue_indexes_validate_ranges_and_order_units() {
+        assert_eq!(parse_cue_index("01:02:03"), Some(4_653));
+        assert_eq!(parse_cue_index("00:60:00"), None);
+        assert_eq!(parse_cue_index("00:00:75"), None);
+    }
+
+    #[test]
+    fn flac_comment_keys_are_extracted_safely() {
+        let mut block = Vec::new();
+        block.extend_from_slice(&3u32.to_le_bytes());
+        block.extend_from_slice(b"ATI");
+        block.extend_from_slice(&1u32.to_le_bytes());
+        block.extend_from_slice(&10u32.to_le_bytes());
+        block.extend_from_slice(b"TITLE=Test");
+        assert_eq!(flac_tag_keys(&block), ["TITLE"]);
+        assert!(flac_tag_keys(&block[..5]).is_empty());
+    }
+
+    fn temporary_directory(label: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("ati-{label}-{nonce}"));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn cue_association_uses_the_referenced_audio_not_directory_count() {
+        let directory = temporary_directory("cue-association");
+        let audio_a = directory.join("Disc A.flac");
+        let audio_b = directory.join("Disc B.flac");
+        let cue = directory.join("Disc A.cue");
+        fs::write(&audio_a, []).unwrap();
+        fs::write(&audio_b, []).unwrap();
+        fs::write(
+            &cue,
+            b"\xef\xbb\xbfFILE \"Disc A.flac\" WAVE\r\n  TRACK 01 AUDIO\r\n    INDEX 01 00:00:00\r\n",
+        )
+        .unwrap();
+
+        assert!(has_cue_for_audio(&audio_a));
+        assert!(!has_cue_for_audio(&audio_b));
+        let mut entry = FileEntry::default();
+        let mut issues = Vec::new();
+        check_cue(&cue, "Disc A.cue", &mut entry, &mut issues);
+        assert!(issues.iter().all(|issue| issue.code != "cue-audio-layout"));
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn tagged_flac() -> Vec<u8> {
+        let mut data = b"fLaC".to_vec();
+        data.extend_from_slice(&[0, 0, 0, 34]);
+        let mut stream_info = [0u8; 34];
+        let stream_word = (44_100u64 << 44) | (1 << 41) | (15 << 36) | 44_100;
+        stream_info[10..18].copy_from_slice(&stream_word.to_be_bytes());
+        data.extend_from_slice(&stream_info);
+
+        let mut comment = Vec::new();
+        comment.extend_from_slice(&3u32.to_le_bytes());
+        comment.extend_from_slice(b"ATI");
+        comment.extend_from_slice(&1u32.to_le_bytes());
+        comment.extend_from_slice(&10u32.to_le_bytes());
+        comment.extend_from_slice(b"TITLE=Test");
+        data.push(0x84);
+        data.extend_from_slice(&[
+            ((comment.len() >> 16) & 0xff) as u8,
+            ((comment.len() >> 8) & 0xff) as u8,
+            (comment.len() & 0xff) as u8,
+        ]);
+        data.extend_from_slice(&comment);
+        data
+    }
+
+    #[test]
+    fn flac_metadata_is_a_whole_track_rule_only_when_cue_references_it() {
+        let directory = temporary_directory("flac-whole-track");
+        let audio = directory.join("Album.flac");
+        fs::write(&audio, tagged_flac()).unwrap();
+
+        let mut entry = FileEntry::default();
+        let mut issues = Vec::new();
+        check_flac(&audio, "CDs/Album.flac", &mut entry, &mut issues);
+        assert!(issues.iter().all(|issue| issue.code != "cd-image-metadata"));
+        assert!(!entry.audio.unwrap().whole_track);
+
+        fs::write(
+            directory.join("Album.cue"),
+            b"\xef\xbb\xbfFILE \"Album.flac\" WAVE\r\n",
+        )
+        .unwrap();
+        let mut entry = FileEntry::default();
+        let mut issues = Vec::new();
+        check_flac(&audio, "CDs/Album.flac", &mut entry, &mut issues);
+        assert!(issues.iter().any(|issue| issue.code == "cd-image-metadata"));
+        assert!(entry.audio.unwrap().whole_track);
+
+        fs::remove_dir_all(directory).unwrap();
     }
 }

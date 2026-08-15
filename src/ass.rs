@@ -1,4 +1,4 @@
-use crate::model::AssSummary;
+use crate::model::{AssSummary, Issue, Severity};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -11,8 +11,47 @@ const TAGS: &[&str] = &[
     "rndz", "rnds", "rnd", "z",
 ];
 
-pub fn inspect(path: &Path, out: &mut AssSummary) -> Result<(), String> {
-    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+pub fn inspect(
+    path: &Path,
+    rel: &str,
+    out: &mut AssSummary,
+    issues: &mut Vec<Issue>,
+) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    if !bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        issues.push(Issue::new(
+            Severity::Error,
+            "ass-no-bom",
+            rel,
+            "ASS 字幕必须使用 UTF-8 BOM",
+        ));
+    }
+    let body = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        &bytes[3..]
+    } else {
+        &bytes
+    };
+    let text = std::str::from_utf8(body).map_err(|_| "ASS 字幕不是 UTF-8".to_string())?;
+    if text.as_bytes().windows(1).enumerate().any(|(index, byte)| {
+        byte[0] == b'\n' && (index == 0 || text.as_bytes()[index - 1] != b'\r')
+    }) {
+        issues.push(Issue::new(
+            Severity::Error,
+            "ass-line-ending",
+            rel,
+            "ASS 字幕必须使用 CRLF 换行",
+        ));
+    }
+    for section in ["[Aegisub Project Garbage]", "[Aegisub Extradata]"] {
+        if text.contains(section) {
+            issues.push(Issue::new(
+                Severity::Error,
+                "ass-private-section",
+                rel,
+                format!("应删除无用字段 {section}"),
+            ));
+        }
+    }
     let mut styles = BTreeMap::new();
     let mut used = BTreeSet::new();
     let mut fonts: BTreeSet<String> = out.used_fonts.iter().cloned().collect();
@@ -90,4 +129,30 @@ pub fn inspect(path: &Path, out: &mut AssSummary) -> Result<(), String> {
     out.style_warnings = warns.into_iter().collect();
     out.unexpected_tags = tags.into_iter().collect();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_missing_bom_lf_and_private_sections() {
+        let path = std::env::temp_dir().join(format!("ati-ass-{}.ass", std::process::id()));
+        fs::write(
+            &path,
+            "[Aegisub Project Garbage]\nStyle: Default, Arial,20\nDialogue: 0,0,0,Default,x\n",
+        )
+        .unwrap();
+        let mut summary = AssSummary::default();
+        let mut issues = Vec::new();
+        inspect(&path, "x.ass", &mut summary, &mut issues).unwrap();
+        let codes = issues
+            .iter()
+            .map(|issue| issue.code)
+            .collect::<BTreeSet<_>>();
+        assert!(codes.contains("ass-no-bom"));
+        assert!(codes.contains("ass-line-ending"));
+        assert!(codes.contains("ass-private-section"));
+        let _ = fs::remove_file(path);
+    }
 }

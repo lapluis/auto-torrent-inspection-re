@@ -31,6 +31,14 @@ fn preferred_text(d: &BTreeMap<Vec<u8>, Value>, key: &[u8], declared: Option<&st
     }
 }
 
+fn preferred_bytes<'a>(d: &'a BTreeMap<Vec<u8>, Value>, key: &[u8]) -> Option<&'a [u8]> {
+    let mut utf = key.to_vec();
+    utf.extend_from_slice(b".utf-8");
+    get(d, &utf)
+        .and_then(Value::bytes)
+        .or_else(|| get(d, key).and_then(Value::bytes))
+}
+
 pub fn load(path: &Path) -> Result<Torrent, String> {
     let data = fs::read(path).map_err(|e| format!("无法读取 {}: {e}", path.display()))?;
     let parsed = bencode::parse(&data).map_err(|e| e.to_string())?;
@@ -56,7 +64,7 @@ pub fn load(path: &Path) -> Result<Torrent, String> {
     }
     let announce = text(get(root, b"announce"), Some("utf-8"));
     if trackers.is_empty() && !announce.is_empty() {
-        trackers.push(vec![announce]);
+        trackers.push(vec![announce.clone()]);
     }
     let source = text(get(info, b"source"), declared_opt);
     let publisher = text(get(info, b"publisher"), declared_opt);
@@ -72,10 +80,16 @@ pub fn load(path: &Path) -> Result<Torrent, String> {
         }
     }
     let mut files = Vec::new();
+    let mut total_size = 0u64;
     let single_file = get(info, b"files").is_none();
+    let mut names_utf8 =
+        preferred_bytes(info, b"name").is_some_and(|x| std::str::from_utf8(x).is_ok());
+    let mut raw_paths = Vec::<Vec<u8>>::new();
     if let Some(xs) = get(info, b"files").and_then(Value::list) {
         for x in xs {
             let Some(fd) = x.dict() else { continue };
+            let file_size = get(fd, b"length").and_then(Value::int).unwrap_or(0).max(0) as u64;
+            total_size = total_size.saturating_add(file_size);
             let Some(parts) = get(fd, b"path.utf-8")
                 .or_else(|| get(fd, b"path"))
                 .and_then(Value::list)
@@ -86,6 +100,23 @@ pub fn load(path: &Path) -> Result<Torrent, String> {
                 .iter()
                 .map(|v| text(Some(v), declared_opt))
                 .collect::<Vec<_>>();
+            let raw_components = parts
+                .iter()
+                .map(|value| value.bytes().unwrap_or_default().to_vec())
+                .collect::<Vec<_>>();
+            names_utf8 &= raw_components
+                .iter()
+                .all(|component| std::str::from_utf8(component).is_ok());
+            raw_paths.push(raw_components.iter().enumerate().fold(
+                Vec::new(),
+                |mut path, (index, component)| {
+                    if index > 0 {
+                        path.push(b'/');
+                    }
+                    path.extend_from_slice(component);
+                    path
+                },
+            ));
             if components
                 .last()
                 .is_some_and(|s| s.starts_with("_____padding_file"))
@@ -94,20 +125,51 @@ pub fn load(path: &Path) -> Result<Torrent, String> {
             }
             files.push(FileEntry {
                 path: components.join("/"),
-                size: get(fd, b"length").and_then(Value::int).unwrap_or(0).max(0) as u64,
+                size: file_size,
                 details: Vec::new(),
+                audio: None,
             });
         }
     } else {
+        total_size = get(info, b"length")
+            .and_then(Value::int)
+            .unwrap_or(0)
+            .max(0) as u64;
         files.push(FileEntry {
             path: name.clone(),
-            size: get(info, b"length")
-                .and_then(Value::int)
-                .unwrap_or(0)
-                .max(0) as u64,
+            size: total_size,
             details: Vec::new(),
+            audio: None,
         });
     }
+    let paths_sorted = raw_paths.windows(2).all(|pair| pair[0] <= pair[1]);
+    let has_v1_pieces = get(info, b"pieces").and_then(Value::bytes).is_some();
+    let has_v2 = get(info, b"meta version").and_then(Value::int) == Some(2);
+    let protocol = match (has_v1_pieces, has_v2) {
+        (true, false) => "v1",
+        (false, true) => "v2",
+        (true, true) => "hybrid",
+        (false, false) => "unknown",
+    };
+    let announce_matches_first_tracker = trackers
+        .first()
+        .and_then(|tier| tier.first())
+        .is_none_or(|tracker| announce == *tracker);
+    let piece_length = get(info, b"piece length")
+        .and_then(Value::int)
+        .unwrap_or(0)
+        .max(0) as u64;
+    let piece_hashes_valid = get(info, b"pieces")
+        .and_then(Value::bytes)
+        .is_some_and(|pieces| {
+            piece_length > 0
+                && pieces.len() % 20 == 0
+                && pieces.len() / 20
+                    == total_size
+                        .div_ceil(piece_length)
+                        .try_into()
+                        .unwrap_or(usize::MAX)
+        });
     Ok(Torrent {
         meta: TorrentMeta {
             name,
@@ -117,13 +179,15 @@ pub fn load(path: &Path) -> Result<Torrent, String> {
             source: if source.is_empty() { publisher } else { source },
             encoding: declared,
             private: get(info, b"private").and_then(Value::int) == Some(1),
-            piece_length: get(info, b"piece length")
-                .and_then(Value::int)
-                .unwrap_or(0)
-                .max(0) as u64,
+            piece_length,
             info_hash,
             magnet,
             trackers,
+            protocol: protocol.into(),
+            paths_sorted,
+            names_utf8,
+            announce_matches_first_tracker,
+            piece_hashes_valid,
         },
         files,
         single_file,
@@ -142,6 +206,8 @@ mod tests {
         assert_eq!(t.meta.name, "foo");
         assert_eq!(t.files[0].size, 3);
         assert_eq!(t.meta.info_hash.len(), 40);
+        assert_eq!(t.meta.protocol, "v1");
+        assert!(t.meta.names_utf8);
         let _ = fs::remove_file(p);
     }
 }

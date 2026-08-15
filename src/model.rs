@@ -56,6 +56,21 @@ pub struct TorrentMeta {
     pub info_hash: String,
     pub magnet: String,
     pub trackers: Vec<Vec<String>>,
+    pub protocol: String,
+    pub paths_sorted: bool,
+    pub names_utf8: bool,
+    pub announce_matches_first_tracker: bool,
+    pub piece_hashes_valid: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct AudioInfo {
+    pub sample_rate: u64,
+    pub bits_per_sample: u64,
+    pub channels: u64,
+    pub has_picture: bool,
+    pub whole_track: bool,
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -63,6 +78,8 @@ pub struct FileEntry {
     pub path: String,
     pub size: u64,
     pub details: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioInfo>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -88,6 +105,9 @@ pub struct AssSummary {
     pub used_fonts: Vec<String>,
     pub style_warnings: Vec<String>,
     pub unexpected_tags: Vec<String>,
+    pub packaged_fonts: Vec<String>,
+    pub missing_fonts: Vec<String>,
+    pub unused_fonts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

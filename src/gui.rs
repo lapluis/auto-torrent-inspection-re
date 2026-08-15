@@ -547,8 +547,10 @@ impl AtiApp {
             (
                 "Fonts / ASS",
                 format!(
-                    "使用字体:\n{}\n\nStyle 警告:\n{}\n\n非标准标签:\n{}",
+                    "使用字体:\n{}\n\n字体包名称:\n{}\n\n缺失字体:\n{}\n\nStyle 警告:\n{}\n\n非标准标签:\n{}",
                     report.ass.used_fonts.join("\n"),
+                    report.ass.packaged_fonts.join("\n"),
+                    report.ass.missing_fonts.join("\n"),
                     report.ass.style_warnings.join("\n"),
                     report.ass.unexpected_tags.join("\n")
                 ),
