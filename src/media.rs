@@ -1,4 +1,7 @@
-use crate::model::{Issue, Severity};
+use crate::{
+    config::RuleSet,
+    model::{Issue, Severity},
+};
 use matroska::{Language, Matroska, Settings};
 use regex::Regex;
 use std::{collections::BTreeSet, fs::File, path::Path, sync::LazyLock, time::Duration};
@@ -102,12 +105,18 @@ fn is_undefined(language: Option<&str>) -> bool {
     language.is_none_or(|value| matches!(value, "" | "und"))
 }
 
-fn valid_spoken_language(language: Option<&str>) -> bool {
-    language
-        .is_some_and(|value| matches!(value, "ja" | "jpn" | "en" | "eng" | "zh" | "zho" | "chi"))
+fn valid_spoken_language(language: Option<&str>, rules: &RuleSet) -> bool {
+    language.is_some_and(|value| {
+        rules
+            .config
+            .media
+            .spoken_languages
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(value))
+    })
 }
 
-fn validate(path: &str, extension: &str, facts: &MediaFacts) -> Vec<Issue> {
+fn validate(path: &str, extension: &str, facts: &MediaFacts, rules: &RuleSet) -> Vec<Issue> {
     let mut issues = Vec::new();
     let videos = facts
         .tracks
@@ -161,7 +170,7 @@ fn validate(path: &str, extension: &str, facts: &MediaFacts) -> Vec<Issue> {
         }
     }
     for track in &audios {
-        if !valid_spoken_language(track.language.as_deref()) {
+        if !valid_spoken_language(track.language.as_deref(), rules) {
             issues.push(Issue::new(
                 Severity::Error,
                 "audio-language",
@@ -187,7 +196,7 @@ fn validate(path: &str, extension: &str, facts: &MediaFacts) -> Vec<Issue> {
         ));
     }
     for track in subtitles {
-        if !valid_spoken_language(track.language.as_deref()) {
+        if !valid_spoken_language(track.language.as_deref(), rules) {
             issues.push(Issue::new(
                 Severity::Error,
                 "subtitle-language",
@@ -204,14 +213,14 @@ fn validate(path: &str, extension: &str, facts: &MediaFacts) -> Vec<Issue> {
             ));
         }
     }
-    check_chapters(path, facts, &mut issues);
+    check_chapters(path, facts, &mut issues, rules);
     if extension == "mkv" {
         check_filename_codecs(path, facts, &mut issues);
     }
     issues
 }
 
-fn check_chapters(path: &str, facts: &MediaFacts, issues: &mut Vec<Issue>) {
+fn check_chapters(path: &str, facts: &MediaFacts, issues: &mut Vec<Issue>, rules: &RuleSet) {
     if facts.chapters.is_empty() {
         return;
     }
@@ -244,14 +253,13 @@ fn check_chapters(path: &str, facts: &MediaFacts, issues: &mut Vec<Issue>) {
             "整组章节必须使用相同语言",
         ));
     }
-    static DEFAULT_CHAPTER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^Chapter (?<number>[0-9]{2})$").unwrap());
     let default_names = facts
         .chapters
         .iter()
         .filter_map(|chapter| chapter.displays.first())
         .map(|display| {
-            DEFAULT_CHAPTER
+            rules
+                .default_chapter()
                 .captures(&display.0)
                 .map(|capture| (&display.1, capture))
         })
@@ -259,7 +267,14 @@ fn check_chapters(path: &str, facts: &MediaFacts, issues: &mut Vec<Issue>) {
     if let Some(names) = default_names {
         for (index, (language, capture)) in names.iter().enumerate() {
             let number = capture["number"].parse::<usize>().unwrap_or(0);
-            if number != index + 1 || !matches!(language.as_str(), "en" | "eng") {
+            if number != index + 1
+                || !rules
+                    .config
+                    .media
+                    .default_chapter_languages
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(language))
+            {
                 issues.push(Issue::new(
                     Severity::Error,
                     "chapter-default-name",
@@ -378,7 +393,11 @@ fn resolution_label(height: u64) -> String {
     }
 }
 
-pub fn inspect(path: &Path, rel: &str) -> Result<(Vec<String>, Vec<Issue>), String> {
+pub fn inspect(
+    path: &Path,
+    rel: &str,
+    rules: &RuleSet,
+) -> Result<(Vec<String>, Vec<Issue>), String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
     let media = Matroska::open(file).map_err(|error| error.to_string())?;
     let facts = facts(&media);
@@ -403,12 +422,16 @@ pub fn inspect(path: &Path, rel: &str) -> Result<(Vec<String>, Vec<Issue>), Stri
         }
         details.push(value);
     }
-    Ok((details, validate(rel, &extension, &facts)))
+    Ok((details, validate(rel, &extension, &facts, rules)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rules() -> RuleSet {
+        RuleSet::bundled().unwrap()
+    }
 
     fn track(kind: TrackKind, language: Option<&str>, default: bool) -> TrackFact {
         TrackFact {
@@ -432,7 +455,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let codes = validate("x.mkv", "mkv", &facts)
+        let codes = validate("x.mkv", "mkv", &facts, &rules())
             .into_iter()
             .map(|issue| issue.code)
             .collect::<BTreeSet<_>>();
@@ -462,7 +485,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let codes = validate("x.mkv", "mkv", &facts)
+        let codes = validate("x.mkv", "mkv", &facts, &rules())
             .into_iter()
             .map(|issue| issue.code)
             .collect::<BTreeSet<_>>();
@@ -489,11 +512,28 @@ mod tests {
             tracks: vec![track(TrackKind::Audio, Some("jpn"), false)],
             ..Default::default()
         };
-        let issues = validate("name inherited from mkv.mka", "mka", &facts);
+        let issues = validate("name inherited from mkv.mka", "mka", &facts, &rules());
         assert!(
             issues
                 .iter()
                 .all(|issue| !issue.code.starts_with("filename-"))
         );
+    }
+
+    #[test]
+    fn configured_media_languages_are_used() {
+        let rules = RuleSet::from_toml(
+            r#"
+[media]
+spoken_languages = ["deu"]
+"#,
+        )
+        .unwrap();
+        let facts = MediaFacts {
+            tracks: vec![track(TrackKind::Audio, Some("deu"), true)],
+            ..Default::default()
+        };
+        let issues = validate("x.mkv", "mkv", &facts, &rules);
+        assert!(issues.iter().all(|issue| issue.code != "audio-language"));
     }
 }

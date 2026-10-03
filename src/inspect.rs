@@ -1,5 +1,7 @@
 use crate::{
-    ass, eac_log, font,
+    ass,
+    config::RuleSet,
+    eac_log, font,
     model::{AssSummary, AudioInfo, DuplicateGroup, FileEntry, Issue, Report, Severity},
     torrent,
     util::{crc32_file, decode_text, human_size},
@@ -15,32 +17,27 @@ use std::{
 };
 use walkdir::WalkDir;
 
-const DEFAULT_TRACKERS: &[&str] = &[
-    "http://open.acgtracker.com:1096/announce",
-    "http://nyaa.tracker.wf:7777/announce",
-    "http://sukebei.tracker.wf:8888/announce",
-    "udp://tracker.torrent.eu.org:451/announce",
-    "udp://open.stealth.si:80/announce",
-    "udp://tracker.opentrackr.org:1337/announce",
-    "http://t.acg.rip:6699/announce",
-    "http://share.hkg-fansub.info:80/announce.php",
-    "http://tracker.sbsub.com:2710/announce",
-];
-
 pub fn inspect_path(path: &Path, deep: bool) -> Result<Report, String> {
-    if path.is_dir() {
-        inspect_dir(path, deep)
+    let rules = RuleSet::runtime_default()?;
+    inspect_path_with_rules(path, deep, &rules)
+}
+
+pub fn inspect_path_with_rules(path: &Path, deep: bool, rules: &RuleSet) -> Result<Report, String> {
+    let mut report = if path.is_dir() {
+        inspect_dir(path, deep, rules)
     } else if path
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("torrent"))
     {
-        inspect_torrent(path)
+        inspect_torrent(path, rules)
     } else {
-        Err("输入必须是目录或 .torrent 文件".into())
-    }
+        return Err("输入必须是目录或 .torrent 文件".into());
+    }?;
+    rules.apply(&mut report);
+    Ok(report)
 }
 
-fn inspect_torrent(path: &Path) -> Result<Report, String> {
+fn inspect_torrent(path: &Path, rules: &RuleSet) -> Result<Report, String> {
     let t = torrent::load(path)?;
     let mut r = Report {
         input: path.display().to_string(),
@@ -57,20 +54,26 @@ fn inspect_torrent(path: &Path) -> Result<Report, String> {
             "原版 ATI 不支持单文件模式；Rust 版仍展示其元数据",
         ));
     }
-    validate_virtual(&mut r);
+    validate_virtual(&mut r, rules);
     let torrent_name = r.torrent.as_ref().map(|meta| meta.name.clone()).unwrap();
-    validate_tree_directories(&mut r, &torrent_name);
-    check_torrent_rules(&mut r, path);
-    check_trackers(&mut r);
-    crate::layout::check(path, &mut r);
+    validate_tree_directories(&mut r, &torrent_name, rules);
+    check_torrent_rules(&mut r, path, rules);
+    check_trackers(&mut r, rules);
+    crate::layout::check(path, &mut r, rules);
     duplicates_by_size(&mut r, false);
     Ok(r)
 }
 
-fn check_torrent_rules(r: &mut Report, path: &Path) {
+fn check_torrent_rules(r: &mut Report, path: &Path, rules: &RuleSet) {
     let Some(t) = &r.torrent else { return };
     let mut pending = Vec::new();
-    if t.protocol != "v1" {
+    if !rules
+        .config
+        .torrent
+        .allowed_protocols
+        .iter()
+        .any(|protocol| protocol.eq_ignore_ascii_case(&t.protocol))
+    {
         pending.push(Issue::new(
             Severity::Error,
             "torrent-protocol",
@@ -102,7 +105,13 @@ fn check_torrent_rules(r: &mut Report, path: &Path) {
             "发布种子必须是 public torrent",
         ));
     }
-    if !matches!(t.piece_length, 4_194_304 | 8_388_608 | 16_777_216) {
+    if !rules
+        .config
+        .torrent
+        .allowed_piece_sizes_mib
+        .iter()
+        .any(|size| size.saturating_mul(1024 * 1024) == t.piece_length)
+    {
         pending.push(Issue::new(
             Severity::Warning,
             "torrent-piece-size",
@@ -133,9 +142,7 @@ fn check_torrent_rules(r: &mut Report, path: &Path) {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    static VERSIONED_TORRENT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\.v[1-9][0-9]*\.torrent$").unwrap());
-    if !VERSIONED_TORRENT.is_match(file_name) {
+    if !rules.torrent_filename().is_match(file_name) {
         pending.push(Issue::new(
             Severity::Error,
             "torrent-file-version",
@@ -146,11 +153,14 @@ fn check_torrent_rules(r: &mut Report, path: &Path) {
     r.issues.extend(pending);
 }
 
-fn check_trackers(r: &mut Report) {
+fn check_trackers(r: &mut Report, rules: &RuleSet) {
     let Some(t) = &r.torrent else { return };
-    let expected = DEFAULT_TRACKERS
+    let expected = rules
+        .config
+        .torrent
+        .trackers
         .iter()
-        .map(|tracker| vec![(*tracker).to_string()])
+        .map(|tracker| vec![tracker.clone()])
         .collect::<Vec<_>>();
     if t.trackers != expected {
         r.issues.push(Issue::new(
@@ -176,7 +186,7 @@ fn enumerate(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-fn inspect_dir(path: &Path, deep: bool) -> Result<Report, String> {
+fn inspect_dir(path: &Path, deep: bool, rules: &RuleSet) -> Result<Report, String> {
     let paths = enumerate(path)?;
     let mut r = Report {
         input: path.display().to_string(),
@@ -196,14 +206,14 @@ fn inspect_dir(path: &Path, deep: bool) -> Result<Report, String> {
             details: Vec::new(),
             audio: None,
         };
-        base_file_checks(&p, &rel, size, &mut r.issues);
+        base_file_checks(&p, &rel, size, &mut r.issues, rules);
         if deep && size > 0 {
-            deep_file_checks(&p, &rel, &mut entry, &mut r.issues, &mut r.ass);
+            deep_file_checks(&p, &rel, &mut entry, &mut r.issues, &mut r.ass, rules);
         }
         r.files.push(entry);
     }
-    validate_directory_names(path, &mut r);
-    crate::layout::check(path, &mut r);
+    validate_directory_names(path, &mut r, rules);
+    crate::layout::check(path, &mut r, rules);
     check_ass_summary(&mut r);
     duplicates_by_size(&mut r, deep);
     Ok(r)
@@ -225,29 +235,7 @@ fn ext(path: &Path) -> String {
 fn in_area(rel: &str, name: &str) -> bool {
     rel == name || rel.starts_with(&format!("{name}/")) || rel.contains(&format!("/{name}/"))
 }
-const GROUP: &str = r"[^\[\]]*VCB-S(?:tudio)?[^\[\]]*";
-const TITLE: &str = r"(?:[^\[\] ]+[^\[\]]*[^\[\] ]+|[^\[\] ]+)";
-const PROFILE: &str = r"(?:(?:Hi10p|Hi444pp|Ma1(?:0|2)p|Ma444-1(?:0|2)p)_)?(?:[1-9][0-9]{2,3}p|4K)(?:_(?:HDR10?|SDR|DoVi(?:_P[0-9.]+)?))?";
-const AV_FORMAT: &str = r"(?:x264|x265|svtav1)(?:_[0-9]?flac)?(?:_[0-9]?aac)?(?:_[0-9]?eac3)?(?:_[0-9]?ac3)?(?:_[0-9]?dts)?";
-
-static SERIES_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^\[{GROUP}\] {TITLE}$")).unwrap());
-static SEASON_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^\[{GROUP}\] {TITLE} \[{PROFILE}\]$")).unwrap());
-static NORMAL_FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"^\[{GROUP}\] {TITLE} (?:\[{TITLE}\])?\[{PROFILE}\]\[{AV_FORMAT}\](?:(?:\.[A-Za-z0-9_&-]+)?\.ass|(?:\[[A-Za-z0-9_&-]+\])?\.(?:mkv|mka|mp4))$"
-    ))
-    .unwrap()
-});
-static SPECIAL_FILE_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"^\[{GROUP}\] {TITLE} \[{TITLE}\]\.(?:png|7z|zip|flac|m4a|eac3|ac3|dts)$"
-    ))
-    .unwrap()
-});
-
-fn naming_looks_valid(rel: &str) -> bool {
+fn naming_looks_valid(rel: &str, rules: &RuleSet) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     if name == "readme about WebP.txt" {
         return true;
@@ -257,26 +245,36 @@ fn naming_looks_valid(rel: &str) -> bool {
         .map(|x| x.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if in_area(rel, "CDs") {
-        matches!(
-            e.as_str(),
-            "mkv" | "mp4" | "flac" | "wv" | "m4a" | "mp3" | "cue" | "log" | "jpg" | "webp" | "png"
-        )
+        rules
+            .config
+            .naming
+            .cd_extensions
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&e))
     } else if in_area(rel, "Scans") {
-        matches!(e.as_str(), "jpg" | "webp" | "png" | "7z" | "zip" | "epub")
+        rules
+            .config
+            .naming
+            .scan_extensions
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(&e))
     } else if e == "mka" {
         // 外挂音轨沿用对应 MKV 的完整文件名，由布局检查确认二者配对。
         true
     } else {
-        NORMAL_FILE_NAME.is_match(name) || SPECIAL_FILE_NAME.is_match(name)
+        rules.normal_file_name().is_match(name) || rules.special_file_name().is_match(name)
     }
 }
-fn base_file_checks(_p: &Path, rel: &str, size: u64, issues: &mut Vec<Issue>) {
-    if rel.chars().count() > 240 {
+fn base_file_checks(_p: &Path, rel: &str, size: u64, issues: &mut Vec<Issue>, rules: &RuleSet) {
+    if rel.chars().count() > rules.config.limits.max_path_chars {
         issues.push(Issue::new(
             Severity::Error,
             "path-too-long",
             rel,
-            "路径超过原版限制 240 字符",
+            format!(
+                "路径超过配置限制 {} 字符",
+                rules.config.limits.max_path_chars
+            ),
         ));
         return;
     }
@@ -293,7 +291,7 @@ fn base_file_checks(_p: &Path, rel: &str, size: u64, issues: &mut Vec<Issue>) {
         issues.push(Issue::new(Severity::Error, "empty-file", rel, "空文件"));
         return;
     }
-    if !naming_looks_valid(rel) {
+    if !naming_looks_valid(rel, rules) {
         issues.push(Issue::new(
             Severity::Warning,
             "invalid-name",
@@ -302,16 +300,16 @@ fn base_file_checks(_p: &Path, rel: &str, size: u64, issues: &mut Vec<Issue>) {
         ));
     }
 }
-fn validate_virtual(r: &mut Report) {
+fn validate_virtual(r: &mut Report, rules: &RuleSet) {
     let items = r.files.clone();
     for f in items {
-        base_file_checks(Path::new(&f.path), &f.path, f.size, &mut r.issues)
+        base_file_checks(Path::new(&f.path), &f.path, f.size, &mut r.issues, rules)
     }
 }
 
-fn validate_tree_directories(r: &mut Report, root_name: &str) {
+fn validate_tree_directories(r: &mut Report, root_name: &str, rules: &RuleSet) {
     let is_series = r.files.iter().all(|file| file.path.contains('/'));
-    if is_series && !SERIES_NAME.is_match(root_name) {
+    if is_series && !rules.series_name().is_match(root_name) {
         r.issues.push(Issue::new(
             Severity::Warning,
             "invalid-series-name",
@@ -340,7 +338,7 @@ fn validate_tree_directories(r: &mut Report, root_name: &str) {
         seasons.insert(root_name.to_owned());
     }
     for season in seasons {
-        if !SEASON_NAME.is_match(&season) {
+        if !rules.season_name().is_match(&season) {
             r.issues.push(Issue::new(
                 Severity::Warning,
                 "invalid-season-name",
@@ -350,7 +348,13 @@ fn validate_tree_directories(r: &mut Report, root_name: &str) {
         }
     }
     for (season, directory) in subdirectories {
-        if !matches!(directory.as_str(), "CDs" | "Scans" | "SPs") {
+        if !rules
+            .config
+            .naming
+            .allowed_subdirectories
+            .iter()
+            .any(|allowed| allowed == &directory)
+        {
             r.issues.push(Issue::new(
                 Severity::Warning,
                 "invalid-directory-name",
@@ -405,12 +409,13 @@ fn deep_file_checks(
     entry: &mut FileEntry,
     issues: &mut Vec<Issue>,
     ass_summary: &mut AssSummary,
+    rules: &RuleSet,
 ) {
     let e = ext(p);
     match e.as_str() {
         "cue" => check_cue(p, rel, entry, issues),
-        "flac" => check_flac(p, rel, entry, issues),
-        "png" | "jpg" | "jpeg" | "webp" => check_image(p, entry, issues, rel),
+        "flac" => check_flac(p, rel, entry, issues, rules),
+        "png" | "jpg" | "jpeg" | "webp" => check_image(p, entry, issues, rel, rules),
         "log" => check_log(p, rel, entry, issues),
         "ass" => {
             if let Err(err) = ass::inspect(p, rel, ass_summary, issues) {
@@ -425,7 +430,7 @@ fn deep_file_checks(
         {
             check_font_package(p, rel, ass_summary, issues)
         }
-        "mkv" | "mka" => match crate::media::inspect(p, rel) {
+        "mkv" | "mka" => match crate::media::inspect(p, rel, rules) {
             Ok((details, media_issues)) => {
                 entry.details.extend(details);
                 issues.extend(media_issues);
@@ -690,7 +695,13 @@ fn has_cue_for_audio(audio: &Path) -> bool {
         .any(|cue| cue_references_audio(&cue, &audio_name))
 }
 
-fn check_flac(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
+fn check_flac(
+    p: &Path,
+    rel: &str,
+    entry: &mut FileEntry,
+    issues: &mut Vec<Issue>,
+    rules: &RuleSet,
+) {
     let Ok(data) = fs::read(p) else { return };
     if data.len() < 42 || &data[..4] != b"fLaC" {
         issues.push(Issue::new(
@@ -778,7 +789,7 @@ fn check_flac(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue
             bits,
             ratio * 100.0
         ));
-        if ratio > 0.9 {
+        if ratio > rules.config.limits.flac_compression_warn_ratio {
             issues.push(Issue::new(
                 Severity::Warning,
                 "flac-compression",
@@ -831,7 +842,13 @@ fn parse_hires_album(album: &str) -> Option<(u64, u64)> {
         captures["rate"].parse().ok()?,
     ))
 }
-fn check_image(p: &Path, entry: &mut FileEntry, issues: &mut Vec<Issue>, rel: &str) {
+fn check_image(
+    p: &Path,
+    entry: &mut FileEntry,
+    issues: &mut Vec<Issue>,
+    rel: &str,
+    rules: &RuleSet,
+) {
     match imagesize::size(p) {
         Ok(size) => {
             let bit_depth = if ext(p) == "png" {
@@ -847,29 +864,62 @@ fn check_image(p: &Path, entry: &mut FileEntry, issues: &mut Vec<Issue>, rel: &s
             entry
                 .details
                 .push(format!("{}x{}{bit_depth}", size.width, size.height));
-            if ext(p) == "webp" && (size.width > 16_383 || size.height > 16_383) {
+            if ext(p) == "png" {
+                let mut header = [0u8; 33];
+                let ratio = File::open(p)
+                    .and_then(|mut file| file.read_exact(&mut header))
+                    .map_err(|error| error.to_string())
+                    .and_then(|()| crate::parity::png_ratio(&header, entry.size));
+                match ratio {
+                    Ok(Some(ratio)) => {
+                        entry
+                            .details
+                            .push(format!("PNG 压缩率 {:.2}%", ratio * 100.0));
+                        if ratio > rules.config.limits.png_compression_warn_ratio {
+                            issues.push(Issue::new(
+                                Severity::Warning,
+                                "png-compression",
+                                rel,
+                                format!("PNG 压缩率 {:.2}%，可能未充分压缩", ratio * 100.0),
+                            ));
+                        }
+                    }
+                    Ok(None) => entry.details.push("索引色 PNG，不估算压缩率".into()),
+                    Err(error) => {
+                        issues.push(Issue::new(Severity::Error, "invalid-signature", rel, error))
+                    }
+                }
+            }
+            let webp_max = rules.config.limits.webp_max_dimension;
+            if ext(p) == "webp" && (size.width > webp_max || size.height > webp_max) {
                 issues.push(Issue::new(
                     Severity::Error,
                     "webp-dimensions",
                     rel,
-                    "WEBP 最长边不得超过 16383 像素",
+                    format!("WEBP 最长边不得超过 {webp_max} 像素"),
                 ));
             }
             if rel.ends_with("/Cover.jpg") || rel == "Cover.jpg" {
                 let short = size.width.min(size.height);
-                if short < 750 {
+                if short < rules.config.limits.cover_short_edge_min {
                     issues.push(Issue::new(
                         Severity::Error,
                         "cd-cover-resolution",
                         rel,
-                        format!("封面图短边仅 {short} 像素，不得小于 750"),
+                        format!(
+                            "封面图短边仅 {short} 像素，不得小于 {}",
+                            rules.config.limits.cover_short_edge_min
+                        ),
                     ));
-                } else if short > 2000 {
+                } else if short > rules.config.limits.cover_short_edge_warn_max {
                     issues.push(Issue::new(
                         Severity::Warning,
                         "cd-cover-resolution",
                         rel,
-                        format!("封面图短边为 {short} 像素，一般不应超过 2000"),
+                        format!(
+                            "封面图短边为 {short} 像素，一般不应超过 {}",
+                            rules.config.limits.cover_short_edge_warn_max
+                        ),
                     ));
                 }
             }
@@ -883,12 +933,12 @@ fn check_image(p: &Path, entry: &mut FileEntry, issues: &mut Vec<Issue>, rel: &s
     }
 }
 
-fn validate_directory_names(root: &Path, r: &mut Report) {
+fn validate_directory_names(root: &Path, r: &mut Report, rules: &RuleSet) {
     let root_name = root
         .file_name()
         .map(|x| x.to_string_lossy())
         .unwrap_or_default();
-    validate_tree_directories(r, &root_name);
+    validate_tree_directories(r, &root_name, rules);
 }
 fn check_ass_summary(r: &mut Report) {
     for w in &r.ass.style_warnings {
@@ -998,15 +1048,37 @@ mod tests {
     use super::*;
     use crate::model::TorrentMeta;
 
+    fn rules() -> RuleSet {
+        RuleSet::bundled().unwrap()
+    }
+
     #[test]
     fn vcb_studio_file_names_follow_original_rules() {
+        let rules = rules();
         assert!(naming_looks_valid(
-            "[VCB-Studio] Saki/[VCB-Studio] Saki [01][Hi10p_1080p][x264_flac].mkv"
+            "[VCB-Studio] Saki/[VCB-Studio] Saki [01][Hi10p_1080p][x264_flac].mkv",
+            &rules
         ));
         assert!(!naming_looks_valid(
-            "[U2-Rip] Saki/[U2-Rip] Saki [01][Hi10p_720p][x264_flac].mkv"
+            "[U2-Rip] Saki/[U2-Rip] Saki [01][Hi10p_720p][x264_flac].mkv",
+            &rules
         ));
-        assert!(naming_looks_valid("由对应 MKV 继承名称.mka"));
+        assert!(naming_looks_valid("由对应 MKV 继承名称.mka", &rules));
+    }
+
+    #[test]
+    fn configured_path_limit_is_used_by_the_checker() {
+        let rules = RuleSet::from_toml(
+            r#"
+[limits]
+max_path_chars = 3
+"#,
+        )
+        .unwrap();
+        let mut issues = Vec::new();
+        base_file_checks(Path::new("abcd"), "abcd", 1, &mut issues, &rules);
+        assert_eq!(issues[0].code, "path-too-long");
+        assert!(issues[0].message.contains('3'));
     }
 
     #[test]
@@ -1024,7 +1096,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        validate_tree_directories(&mut report, "[VCB-Studio] Collection");
+        validate_tree_directories(&mut report, "[VCB-Studio] Collection", &rules());
         assert_eq!(
             report
                 .issues
@@ -1035,7 +1107,7 @@ mod tests {
         );
     }
 
-    fn compliant_torrent_meta() -> TorrentMeta {
+    fn compliant_torrent_meta(rules: &RuleSet) -> TorrentMeta {
         TorrentMeta {
             protocol: "v1".into(),
             paths_sorted: true,
@@ -1043,9 +1115,12 @@ mod tests {
             announce_matches_first_tracker: true,
             piece_hashes_valid: true,
             piece_length: 4_194_304,
-            trackers: DEFAULT_TRACKERS
+            trackers: rules
+                .config
+                .torrent
+                .trackers
                 .iter()
-                .map(|tracker| vec![(*tracker).to_string()])
+                .map(|tracker| vec![tracker.clone()])
                 .collect(),
             ..Default::default()
         }
@@ -1053,19 +1128,21 @@ mod tests {
 
     #[test]
     fn compliant_torrent_hard_rules_are_silent() {
+        let rules = rules();
         let mut report = Report {
             input: "release.v1.torrent".into(),
-            torrent: Some(compliant_torrent_meta()),
+            torrent: Some(compliant_torrent_meta(&rules)),
             ..Default::default()
         };
-        check_torrent_rules(&mut report, Path::new("release.v1.torrent"));
-        check_trackers(&mut report);
+        check_torrent_rules(&mut report, Path::new("release.v1.torrent"), &rules);
+        check_trackers(&mut report, &rules);
         assert!(report.issues.is_empty());
     }
 
     #[test]
     fn torrent_hard_rules_report_all_violations() {
-        let mut meta = compliant_torrent_meta();
+        let rules = rules();
+        let mut meta = compliant_torrent_meta(&rules);
         meta.protocol = "hybrid".into();
         meta.paths_sorted = false;
         meta.names_utf8 = false;
@@ -1079,8 +1156,8 @@ mod tests {
             torrent: Some(meta),
             ..Default::default()
         };
-        check_torrent_rules(&mut report, Path::new("release.torrent"));
-        check_trackers(&mut report);
+        check_torrent_rules(&mut report, Path::new("release.torrent"), &rules);
+        check_trackers(&mut report, &rules);
         let codes = report
             .issues
             .iter()
@@ -1180,13 +1257,14 @@ mod tests {
 
     #[test]
     fn flac_metadata_is_a_whole_track_rule_only_when_cue_references_it() {
+        let rules = rules();
         let directory = temporary_directory("flac-whole-track");
         let audio = directory.join("Album.flac");
         fs::write(&audio, tagged_flac()).unwrap();
 
         let mut entry = FileEntry::default();
         let mut issues = Vec::new();
-        check_flac(&audio, "CDs/Album.flac", &mut entry, &mut issues);
+        check_flac(&audio, "CDs/Album.flac", &mut entry, &mut issues, &rules);
         assert!(issues.iter().all(|issue| issue.code != "cd-image-metadata"));
         assert!(!entry.audio.unwrap().whole_track);
 
@@ -1197,7 +1275,7 @@ mod tests {
         .unwrap();
         let mut entry = FileEntry::default();
         let mut issues = Vec::new();
-        check_flac(&audio, "CDs/Album.flac", &mut entry, &mut issues);
+        check_flac(&audio, "CDs/Album.flac", &mut entry, &mut issues, &rules);
         assert!(issues.iter().any(|issue| issue.code == "cd-image-metadata"));
         assert!(entry.audio.unwrap().whole_track);
 

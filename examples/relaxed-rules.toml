@@ -1,0 +1,11 @@
+# Partial override example. Every omitted value inherits ati-rules.toml.
+[limits]
+max_path_chars = 260
+
+[rules.invalid-name]
+enabled = false
+severity = "warning"
+
+[rules.flac-compression]
+enabled = true
+severity = "info"

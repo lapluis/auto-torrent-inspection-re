@@ -1,47 +1,39 @@
-# 原版功能分析与 Rust 映射
+# 旧版与 Rust ATI 功能对照
 
-## 输入模型
+核对日期：2026-10-03。依据本机旧版 C# 源码和新版 Rust 源码；“已实现”表示有实际检查/操作入口，不表示所有交互与原版一致。
 
-原版 `Form1` 接受多文件 `.torrent`、本地目录和拖入的 torrent URL。无论来源为何，数据最终都转换成：
-
-```text
-SeriesDir
-└── SeasonDir
-    └── DirDescription
-        └── FileDescription
-```
-
-种子模式只具备清单信息；目录模式还可读取实际内容并执行深度检查。Rust 版保留这一区别，但将结果归一为 `Report`，桌面窗口、终端和 JSON 共用相同核心。
-
-## 功能映射
-
-| 原版功能 | 原版位置 | Rust 版 |
+| 功能 | 旧版实现 | Rust 状态与入口 |
 |---|---|---|
-| bencode/torrent 解析 | `Objects/TorrentData.cs` | `src/bencode.rs`, `src/torrent.rs` |
-| UTF-8 优先、GBK 等老种子名称 | BencodeNET + code pages | UTF-8/BOM + Windows code page 回退 |
-| tracker 分层与默认列表比较 | `btnAnnounceList_Click` | 报告元数据和 `tracker-list` 告警 |
-| comment/source/private/piece size | `TorrentData` | `TorrentMeta` |
-| info hash、magnet | BencodeNET | 原始 info 字节 SHA-1 + URI 编码 |
-| torrent 文件树 | `TreeViewForm` | `Report.files` / JSON |
-| 两个 torrent 的树差异 | `GetDiffNode` | `ati compare` |
-| VCB-S 命名与目录规则 | `Configuration.cs`, `Description.*` | 目录区域和常见发布名检查 |
-| 路径长度、组合字符、空文件 | `BaseValidation` | 对应 error code |
-| 文件签名与扩展名 | `FileHeader.cs` | 内置签名字典 |
-| CUE 编码/BOM/引用匹配 | `EncodingDetector`, `CueCurer` | UTF-8/BOM 和 `FILE` 引用检查 |
-| FLAC 压缩率、Hi-Res | `FlacData.cs` | STREAMINFO 解析 |
-| PNG 压缩信息 | `PngData.cs` | IHDR 尺寸和位深 |
-| ASS 字体、Style、mod tag | `AssCheck.cs` | `src/ass.rs` |
-| 重复文件 | `FormFileDup.cs` | 大小+扩展名预筛、标准 CRC32 确认 |
-| 显示全部/分类 | WinForms 控件 | 完整 JSON 文件清单 + issue 过滤能力 |
-| 桌面操作 | WinForms | 零依赖 Win32 拖放报告窗口；独立 Windows 子系统 `ati.exe` |
+| 目录、torrent、拖放输入 | Form1 | 已实现；单文件 torrent 也可解析 |
+| tracker、comment/source、private、info hash、magnet | TorrentData | 已实现，报告/JSON 与 Tracker 窗口 |
+| 命名、目录、路径长度、异常字符、空文件 | Description.* | 已实现，可通过 TOML 调整 |
+| 正片/特典序号缺失 | FileOrderMissingInspection | 本次补齐 episode-numbering，按目录、组名、标题、类型分组；不推断最后一集 |
+| 文件签名 | FileHeader | 已实现常见格式；签名字典并非完全一致 |
+| FLAC 压缩率、Hi-Res、封面 | FlacData | 已实现，另有专辑格式、整轨/分轨规则 |
+| PNG 位深、压缩率 | PngData | 本次补齐 PNG 压缩率与阈值；索引色不估算 |
+| CUE 编码、引用检查 | CueCurer/EncodingDetector | 已实现检查；旧编码的自动识别置信度尚未等价移植 |
+| CUE 修复 | CueFix | 本次补齐 CLI 预览/--apply 与 GUI 预览确认；保留 .bak；旧编码须显式指定 |
+| LOG 签名 | LogChecker | 已实现 EAC，另支持 XLD |
+| ASS 字体、Style、mod tag | AssCheck | 已实现；7Z/ZIP 内字体名称读取、缺失字体和层级检查已有实现，旧文档“尚未移植”已过时 |
+| 重复文件 | FormFileDup | 已实现大小+扩展名候选及 CRC32；桌面“重复文件”入口 |
+| 种子差异 | TreeViewForm | 已有 CLI compare；本次补齐桌面“对比种子”入口 |
+| 文件结构浏览 | TreeViewForm | 部分：目前文本清单，不是可展开树；大清单显示截断 |
+| 分类/显示全部 | Form1 | 已实现，但原版编码置信度、独立日志窗口尚缺 |
+| 本地文件右键打开/定位/删除 | Form1 | 尚未移植 |
+| URL 下载种子 | Form1 | 尚未移植；当前输入是本地目录/文件 |
+| WebP readme 生成 | btnWebP_Click | 尚未移植；原版存在处理函数，入口是否可见取决于原版逻辑 |
+| 异步 CRC、取消/进度 | FormFileDup | 部分：Rust GUI 深度扫描仍同步，较大目录可能短暂无响应 |
 
-## 有意不执行的副作用
+## 本次修复边界
 
-检查核心不会删除文件、联网下载 torrent 或自动覆写 CUE。原版这些功能分别会直接删除用户文件、从 URL 写临时文件、生成 `.bak` 后改写文本；Rust 版保持检查器默认只读。
+普通检查保持只读。CUE 修复只改变编码/BOM 和有唯一匹配的 FILE 音频引用，不清除注释或改写曲目。CLI 默认仅预览，--apply 才写入；GUI 保存前显示修改预览。已有备份、引用歧义或无法可靠解码时拒绝操作。
 
-## 尚未移植
+PNG 压缩率是文件大小与估算原始像素字节数之比，沿用旧版 0.99820 校正，仅作可能未充分压缩的提示，不代表图像质量。序号规则检测内部空缺和起始编号，不能判定真实总集数。
 
-- 从 TTF/OTF 内部读取所有本地化 family name，并与 ASS 字体集合核对。
-- 原版禁用代码块中的 WebP readme 自动生成。
+## 后续优先项
 
-这些缺口不会影响 torrent 元数据、命名、文件树、CUE、签名、FLAC、PNG、ASS Style/tag 和重复文件检查。
+1. GUI 后台扫描、取消和进度；大文件树和差异用可搜索窗口替代消息框。
+2. 文件定位/打开、编码信息与日志展示。
+3. URL 下载和 WebP readme 生成作为独立显式操作；删除功能需单独设计恢复机制。
+
+MP4 轨道、精确色彩/帧率、音画同步、假无损等仍属扩展边界，不能列为旧版已具备但移植遗漏的功能。

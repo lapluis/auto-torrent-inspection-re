@@ -1,0 +1,119 @@
+# ATI rule configuration schema. External files may contain only the values
+# they need to override; omitted values inherit this bundled configuration.
+schema_version = 1
+
+[limits]
+max_path_chars = 240
+webp_max_dimension = 16383
+cover_short_edge_min = 750
+cover_short_edge_warn_max = 2000
+flac_compression_warn_ratio = 0.90
+png_compression_warn_ratio = 0.90
+
+[torrent]
+allowed_protocols = ["v1"]
+allowed_piece_sizes_mib = [4, 8, 16]
+versioned_filename_pattern = '\.v[1-9][0-9]*\.torrent$'
+trackers = [
+    "http://open.acgtracker.com:1096/announce",
+    "http://nyaa.tracker.wf:7777/announce",
+    "http://sukebei.tracker.wf:8888/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.opentrackr.org:1337/announce",
+    "http://t.acg.rip:6699/announce",
+    "http://share.hkg-fansub.info:80/announce.php",
+    "http://tracker.sbsub.com:2710/announce",
+]
+
+[naming]
+group_pattern = '[^\[\]]*VCB-S(?:tudio)?[^\[\]]*'
+title_pattern = '(?:[^\[\] ]+[^\[\]]*[^\[\] ]+|[^\[\] ]+)'
+profile_pattern = '(?:(?:Hi10p|Hi444pp|Ma1(?:0|2)p|Ma444-1(?:0|2)p)_)?(?:[1-9][0-9]{2,3}p|4K)(?:_(?:HDR10?|SDR|DoVi(?:_P[0-9.]+)?))?'
+av_format_pattern = '(?:x264|x265|svtav1)(?:_[0-9]?flac)?(?:_[0-9]?aac)?(?:_[0-9]?eac3)?(?:_[0-9]?ac3)?(?:_[0-9]?dts)?'
+cd_extensions = ["mkv", "mp4", "flac", "wv", "m4a", "mp3", "cue", "log", "jpg", "webp", "png"]
+scan_extensions = ["jpg", "webp", "png", "7z", "zip", "epub"]
+allowed_subdirectories = ["CDs", "Scans", "SPs"]
+
+[media]
+spoken_languages = ["ja", "jpn", "en", "eng", "zh", "zho", "chi"]
+default_chapter_languages = ["en", "eng"]
+default_chapter_pattern = '^Chapter (?<number>[0-9]{2})$'
+
+[album]
+forbidden_extensions = ["accuraterip", "m3u", "m3u8", "sfv", "md5"]
+
+# Every emitted issue has a stable code. Set enabled=false to suppress one,
+# or change severity to "info", "warning", or "error".
+[rules]
+ass-line-ending = { enabled = true, severity = "error" }
+ass-mod-tag = { enabled = true, severity = "warning" }
+ass-no-bom = { enabled = true, severity = "error" }
+ass-private-section = { enabled = true, severity = "error" }
+ass-read = { enabled = true, severity = "warning" }
+ass-style = { enabled = true, severity = "warning" }
+audio-default-count = { enabled = true, severity = "error" }
+audio-language = { enabled = true, severity = "error" }
+cd-cover-count = { enabled = true, severity = "error" }
+cd-cover-name = { enabled = true, severity = "error" }
+cd-cover-resolution = { enabled = true, severity = "error" }
+cd-forbidden-file = { enabled = true, severity = "error" }
+cd-format-mismatch = { enabled = true, severity = "error" }
+cd-hires-mismatch = { enabled = true, severity = "error" }
+cd-image-metadata = { enabled = true, severity = "error" }
+cd-split-cover = { enabled = true, severity = "error" }
+cd-split-cover-embedded = { enabled = true, severity = "error" }
+chapter-default-name = { enabled = true, severity = "error" }
+chapter-first-time = { enabled = true, severity = "error" }
+chapter-language-mixed = { enabled = true, severity = "error" }
+chapter-redundant = { enabled = true, severity = "warning" }
+cue-audio-layout = { enabled = true, severity = "error" }
+cue-comment = { enabled = true, severity = "error" }
+cue-encoding = { enabled = true, severity = "error" }
+cue-index-format = { enabled = true, severity = "error" }
+cue-index-order = { enabled = true, severity = "error" }
+cue-missing-audio = { enabled = true, severity = "error" }
+cue-no-bom = { enabled = true, severity = "warning" }
+empty-file = { enabled = true, severity = "error" }
+file-read = { enabled = true, severity = "warning" }
+filename-audio-count = { enabled = true, severity = "error" }
+filename-resolution = { enabled = true, severity = "error" }
+filename-video-codec = { enabled = true, severity = "error" }
+flac-compression = { enabled = true, severity = "warning" }
+font-missing = { enabled = true, severity = "error" }
+font-package-directory = { enabled = true, severity = "error" }
+font-package-empty = { enabled = true, severity = "error" }
+font-package-format = { enabled = true, severity = "warning" }
+font-package-read = { enabled = true, severity = "error" }
+invalid-directory-name = { enabled = true, severity = "warning" }
+invalid-name = { enabled = true, severity = "warning" }
+invalid-season-name = { enabled = true, severity = "warning" }
+invalid-series-name = { enabled = true, severity = "warning" }
+invalid-signature = { enabled = true, severity = "error" }
+matroska-read = { enabled = true, severity = "error" }
+mka-audio-default = { enabled = true, severity = "error" }
+mka-without-mkv = { enabled = true, severity = "error" }
+mkv-video-missing = { enabled = true, severity = "error" }
+path-too-long = { enabled = true, severity = "error" }
+private-torrent = { enabled = true, severity = "error" }
+scan-jpeg-extension = { enabled = true, severity = "error" }
+scan-numbering = { enabled = true, severity = "warning" }
+single-file = { enabled = true, severity = "warning" }
+subtitle-default = { enabled = true, severity = "error" }
+subtitle-language = { enabled = true, severity = "error" }
+tampered-log = { enabled = true, severity = "error" }
+torrent-announce = { enabled = true, severity = "error" }
+torrent-file-version = { enabled = true, severity = "error" }
+torrent-path-encoding = { enabled = true, severity = "error" }
+torrent-path-order = { enabled = true, severity = "error" }
+torrent-piece-hashes = { enabled = true, severity = "error" }
+torrent-piece-size = { enabled = true, severity = "warning" }
+torrent-protocol = { enabled = true, severity = "error" }
+tracker-list = { enabled = true, severity = "error" }
+unexpected-character = { enabled = true, severity = "error" }
+video-default = { enabled = true, severity = "error" }
+video-interlaced = { enabled = true, severity = "error" }
+video-language = { enabled = true, severity = "error" }
+webp-dimensions = { enabled = true, severity = "error" }
+episode-numbering = { enabled = true, severity = "warning" }
+png-compression = { enabled = true, severity = "warning" }

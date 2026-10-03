@@ -1,4 +1,7 @@
-use crate::model::{Issue, Report, Severity};
+use crate::{
+    config::RuleSet,
+    model::{Issue, Report, Severity},
+};
 use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -35,12 +38,25 @@ fn declared_format(ext: &str) -> Option<&'static str> {
     }
 }
 
-pub fn check(_root: &Path, report: &mut Report) {
+pub fn check(_root: &Path, report: &mut Report, rules: &RuleSet) {
+    let paths = report
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect::<Vec<_>>();
+    for (path, message) in crate::parity::numbering_gaps(&paths) {
+        report.issues.push(Issue::new(
+            Severity::Warning,
+            "episode-numbering",
+            path,
+            message,
+        ));
+    }
     check_mka_pairs(report);
     check_cd_declared_formats(report);
     check_cover_layout(report);
     check_scan_names(report);
-    check_forbidden_cd_files(report);
+    check_forbidden_cd_files(report, rules);
 }
 
 fn check_mka_pairs(report: &mut Report) {
@@ -264,13 +280,19 @@ fn check_scan_names(report: &mut Report) {
     }
 }
 
-fn check_forbidden_cd_files(report: &mut Report) {
+fn check_forbidden_cd_files(report: &mut Report, rules: &RuleSet) {
     for file in &report.files {
         if !file.path.split('/').any(|part| part == "CDs") {
             continue;
         }
         let ext = extension(&file.path);
-        if matches!(ext.as_str(), "accuraterip" | "m3u" | "m3u8" | "sfv" | "md5") {
+        if rules
+            .config
+            .album
+            .forbidden_extensions
+            .iter()
+            .any(|forbidden| forbidden.eq_ignore_ascii_case(&ext))
+        {
             report.issues.push(Issue::new(
                 Severity::Error,
                 "cd-forbidden-file",

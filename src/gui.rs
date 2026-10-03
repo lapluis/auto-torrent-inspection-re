@@ -80,8 +80,9 @@ struct AtiApp {
     category: nwg::ComboBox<String>,
     compare: nwg::Button,
     tree: nwg::Button,
+    torrent_diff: nwg::Button,
     show_all: nwg::CheckBox,
-    fix_cue: nwg::CheckBox,
+    fix_cue: nwg::Button,
     current_path: nwg::TextInput,
     results: nwg::ListView,
     status: nwg::StatusBar,
@@ -107,8 +108,9 @@ impl AtiApp {
         let mut category = nwg::ComboBox::default();
         let mut compare = nwg::Button::default();
         let mut tree = nwg::Button::default();
+        let mut torrent_diff = nwg::Button::default();
         let mut show_all = nwg::CheckBox::default();
-        let mut fix_cue = nwg::CheckBox::default();
+        let mut fix_cue = nwg::Button::default();
         let mut current_path = nwg::TextInput::default();
         let mut results = nwg::ListView::default();
         let mut status = nwg::StatusBar::default();
@@ -126,8 +128,10 @@ impl AtiApp {
             .parent(&window)
             .build(&mut category)?;
 
-        build_button(&mut compare, &window, "对比", 204)?;
+        build_button(&mut compare, &window, "重复文件", 204)?;
         build_button(&mut tree, &window, "查看结构", 242)?;
+        build_button(&mut torrent_diff, &window, "对比种子…", 280)?;
+        torrent_diff.set_visible(false);
         compare.set_visible(false);
         tree.set_visible(false);
 
@@ -137,8 +141,8 @@ impl AtiApp {
             .size((SIDEBAR - MARGIN * 2, 25))
             .parent(&window)
             .build(&mut show_all)?;
-        nwg::CheckBox::builder()
-            .text("修复 CUE")
+        nwg::Button::builder()
+            .text("修复 CUE…")
             .position((MARGIN, 470))
             .size((SIDEBAR - MARGIN * 2, 25))
             .parent(&window)
@@ -199,6 +203,7 @@ impl AtiApp {
             category,
             compare,
             tree,
+            torrent_diff,
             show_all,
             fix_cue,
             current_path,
@@ -248,6 +253,10 @@ impl AtiApp {
                         app.show_duplicates()
                     }
                     nwg::Event::OnButtonClick if handle == app.tree.handle => app.show_tree(),
+                    nwg::Event::OnButtonClick if handle == app.torrent_diff.handle => {
+                        app.compare_torrent()
+                    }
+                    nwg::Event::OnButtonClick if handle == app.fix_cue.handle => app.repair_cue(),
                     nwg::Event::OnButtonClick if handle == app.show_all.handle => app.update_rows(),
                     nwg::Event::OnComboxBoxSelection if handle == app.category.handle => {
                         app.update_rows()
@@ -310,7 +319,7 @@ impl AtiApp {
         self.align_content_right_edges();
         self.fit_result_columns();
 
-        let bottom = (height - STATUS_HEIGHT - 68).max(290);
+        let bottom = (height - STATUS_HEIGHT - 68).max(322);
         self.show_all.set_position(MARGIN, bottom);
         self.fix_cue.set_position(MARGIN, bottom + 28);
     }
@@ -424,11 +433,12 @@ impl AtiApp {
                     .set_text(if torrent_mode { "Tracker" } else { "Fonts" });
                 self.compare.set_visible(report.duplicate_candidates > 0);
                 self.tree.set_visible(torrent_mode);
-                self.fix_cue.set_enabled(!torrent_mode);
+                self.torrent_diff.set_visible(torrent_mode);
                 self.category.set_collection(categories(&report));
                 self.category.set_selection(Some(0));
                 self.state.borrow_mut().report = Some(report);
                 self.set_loaded(true);
+                self.fix_cue.set_enabled(!torrent_mode);
                 self.update_rows();
             }
             Err(error) => {
@@ -460,11 +470,16 @@ impl AtiApp {
             {
                 let issue = report.issues.iter().find(|issue| issue.path == file.path);
                 let (path, name) = split_path(&file.path);
+                let name = if file.details.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{name}  [{}]", file.details.join("; "))
+                };
                 rows.push((
                     path.to_owned(),
                     issue
                         .map(|issue| format!("{name}  [{}]", issue.message))
-                        .unwrap_or_else(|| name.to_owned()),
+                        .unwrap_or(name),
                     human_size(file.size),
                     issue_color(issue),
                 ));
@@ -614,10 +629,84 @@ impl AtiApp {
             .collect::<Vec<_>>()
             .join("\n");
         if body.len() > 30_000 {
-            body.truncate(30_000);
+            let mut end = 30_000;
+            while !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            body.truncate(end);
             body.push_str("\n…");
         }
         nwg::modal_info_message(&self.window, "种子结构", &body);
+    }
+
+    fn compare_torrent(&self) {
+        let Some(path) = self.state.borrow().current_path.clone() else {
+            return;
+        };
+        let mut dialog = nwg::FileDialog::default();
+        if nwg::FileDialog::builder()
+            .title("选择要对比的种子")
+            .action(nwg::FileDialogAction::Open)
+            .filters("Torrent 文件(*.torrent)")
+            .build(&mut dialog)
+            .is_ok()
+            && dialog.run(Some(&self.window))
+            && let Ok(other) = dialog.get_selected_item()
+        {
+            match crate::compare_torrents(&path, &PathBuf::from(other)) {
+                Ok(diff) => nwg::modal_info_message(&self.window, "种子差异", &diff),
+                Err(error) => nwg::modal_error_message(&self.window, "对比失败", &error),
+            };
+        }
+    }
+
+    fn repair_cue(&self) {
+        let mut dialog = nwg::FileDialog::default();
+        if nwg::FileDialog::builder()
+            .title("选择要修复的 CUE")
+            .action(nwg::FileDialogAction::Open)
+            .filters("CUE 文件(*.cue)")
+            .build(&mut dialog)
+            .is_err()
+            || !dialog.run(Some(&self.window))
+        {
+            return;
+        }
+        let Ok(path) = dialog.get_selected_item() else {
+            return;
+        };
+        let result = crate::cue_repair::plan(&PathBuf::from(path), None).and_then(|plan| {
+            if plan.changes.is_empty() {
+                nwg::modal_info_message(&self.window, "CUE 修复", "无需修复");
+                return Ok(());
+            }
+            let preview = format!(
+                "{}\n\n{}\n\n保存修改并创建 .bak 备份？",
+                plan.path.display(),
+                plan.changes.join("\n")
+            );
+            if nwg::modal_message(
+                &self.window,
+                &nwg::MessageParams {
+                    title: "CUE 修复预览",
+                    content: &preview,
+                    buttons: nwg::MessageButtons::YesNo,
+                    icons: nwg::MessageIcons::Question,
+                },
+            ) == nwg::MessageChoice::Yes
+            {
+                plan.apply()?;
+                self.inspect_current();
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            nwg::modal_error_message(
+                &self.window,
+                "CUE 修复失败",
+                &format!("{error}\n\n旧编码文件可使用 ati-cli fix-cue --encoding 编码名 预览。"),
+            );
+        }
     }
 }
 
