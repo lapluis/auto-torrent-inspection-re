@@ -1,7 +1,7 @@
 //! Native Windows GUI front-end backed by Win32 common controls.
 use crate::{
     inspect::{InspectControl, InspectError, InspectProgress, InspectStage},
-    model::{Issue, Report, Severity},
+    model::{FileEntry, Issue, Report, Severity},
     util::human_size,
 };
 use native_windows_gui as nwg;
@@ -195,12 +195,18 @@ impl AtiApp {
         });
         results.insert_column(nwg::InsertListViewColumn {
             index: Some(1),
-            width: Some(330),
-            text: Some("文件名 / 检查结果".into()),
+            width: Some(190),
+            text: Some("文件名".into()),
             ..Default::default()
         });
         results.insert_column(nwg::InsertListViewColumn {
             index: Some(2),
+            width: Some(260),
+            text: Some("检查结果".into()),
+            ..Default::default()
+        });
+        results.insert_column(nwg::InsertListViewColumn {
+            index: Some(3),
             fmt: Some(nwg::ListViewColumnFlags::RIGHT),
             width: Some(90),
             text: Some("大小".into()),
@@ -606,18 +612,12 @@ impl AtiApp {
                 .iter()
                 .filter(|file| category_matches(&file.path, &category))
             {
-                let issue = report.issues.iter().find(|issue| issue.path == file.path);
+                let issue = worst_issue(report, &file.path);
                 let (path, name) = split_path(&file.path);
-                let name = if file.details.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{name}  [{}]", file.details.join("; "))
-                };
                 rows.push((
                     path.to_owned(),
-                    issue
-                        .map(|issue| format!("{name}  [{}]", issue.message))
-                        .unwrap_or(name),
+                    name.to_owned(),
+                    file_result(report, file),
                     human_size(file.size),
                     issue_color(issue),
                 ));
@@ -639,7 +639,8 @@ impl AtiApp {
                 );
                 rows.push((
                     path.to_owned(),
-                    format!("{name}  [{}]", issue.message),
+                    name.to_owned(),
+                    issue.message.clone(),
                     size,
                     issue_color(Some(issue)),
                 ));
@@ -650,9 +651,11 @@ impl AtiApp {
         self.results.set_redraw(false);
         self.results.clear();
         let mut colors = Vec::with_capacity(rows.len());
-        for (path, name, size, (background, foreground)) in rows {
-            self.results
-                .insert_items_row(None, &[path.as_str(), name.as_str(), size.as_str()]);
+        for (path, name, result, size, (background, foreground)) in rows {
+            self.results.insert_items_row(
+                None,
+                &[path.as_str(), name.as_str(), result.as_str(), size.as_str()],
+            );
             colors.push((background, foreground));
         }
         self.state.borrow_mut().row_colors = colors;
@@ -862,13 +865,35 @@ fn build_button(
         .build(button)
 }
 
-fn result_column_widths(client_width: i32, scale_factor: f64) -> [isize; 3] {
-    let available = client_width.max(3);
-    let path = (available * 30 / 100).max(1);
+fn result_column_widths(client_width: i32, scale_factor: f64) -> [isize; 4] {
+    let available = client_width.max(4);
+    let path = (available * 20 / 100).max(1);
+    let name = (available * 26 / 100).max(1);
     let desired_size = (92.0 * scale_factor).round() as i32;
-    let size = desired_size.clamp(1, (available - path - 1).max(1));
-    let name = (available - path - size).max(1);
-    [path as isize, name as isize, size as isize]
+    let remaining = (available - path - name).max(2);
+    let size = desired_size.clamp(1, remaining - 1);
+    let result = (available - path - name - size).max(1);
+    [path as isize, name as isize, result as isize, size as isize]
+}
+
+fn worst_issue<'a>(report: &'a Report, path: &str) -> Option<&'a Issue> {
+    report
+        .issues
+        .iter()
+        .filter(|issue| issue.path == path)
+        .max_by_key(|issue| issue.severity)
+}
+
+fn file_result(report: &Report, file: &FileEntry) -> String {
+    let mut parts = file.details.iter().map(String::as_str).collect::<Vec<_>>();
+    parts.extend(
+        report
+            .issues
+            .iter()
+            .filter(|issue| issue.path == file.path)
+            .map(|issue| issue.message.as_str()),
+    );
+    parts.join("; ")
 }
 
 fn progress_text(progress: InspectProgress) -> String {
@@ -982,13 +1007,13 @@ mod tests {
     #[test]
     fn result_columns_fill_client_width_at_scaled_dpi() {
         let widths = result_column_widths(843, 1.5);
-        assert_eq!(widths, [252, 453, 138]);
+        assert_eq!(widths, [168, 219, 318, 138]);
         assert_eq!(widths.iter().sum::<isize>(), 843);
     }
 
     #[test]
-    fn result_columns_do_not_overflow_a_tiny_client() {
+    fn result_columns_keep_each_column_visible_on_a_tiny_client() {
         let widths = result_column_widths(3, 1.5);
-        assert_eq!(widths, [1, 1, 1]);
+        assert_eq!(widths, [1, 1, 1, 1]);
     }
 }
