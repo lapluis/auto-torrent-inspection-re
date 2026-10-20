@@ -24,7 +24,7 @@ ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] 
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-native-windows-gui = { version = "1.0.13", default-features = false, features = ["combobox", "file-dialog", "high-dpi", "list-view", "status-bar"] }
+native-windows-gui = { version = "1.0.13", default-features = false, features = ["combobox", "file-dialog", "high-dpi", "list-view", "notice", "status-bar"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [lib]

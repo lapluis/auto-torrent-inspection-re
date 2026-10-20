@@ -4,41 +4,155 @@ use crate::{
     eac_log, font,
     model::{AssSummary, AudioInfo, DuplicateGroup, FileEntry, Issue, Report, Severity},
     torrent,
-    util::{crc32_file, decode_text, human_size},
+    util::{crc32_file_with_cancel, decode_text, human_size},
     xld_log,
 };
 use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use walkdir::WalkDir;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InspectError {
+    Cancelled,
+    Failed(String),
+}
+
+impl InspectError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => "检查已取消".into(),
+            Self::Failed(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for InspectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("检查已取消"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for InspectError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InspectStage {
+    Enumerating,
+    CheckingFiles,
+    CheckingDuplicates,
+    Summarizing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InspectProgress {
+    pub stage: InspectStage,
+    pub current: usize,
+    pub total: Option<usize>,
+}
+
+/// Cancellation and progress hooks for an inspection. The default value runs
+/// to completion without observing anything.
+#[derive(Clone, Copy, Default)]
+pub struct InspectControl<'a> {
+    cancel: Option<&'a AtomicBool>,
+    progress: Option<&'a dyn Fn(InspectProgress)>,
+}
+
+impl<'a> InspectControl<'a> {
+    pub fn new(cancel: &'a AtomicBool, progress: &'a dyn Fn(InspectProgress)) -> Self {
+        Self {
+            cancel: Some(cancel),
+            progress: Some(progress),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn check(&self) -> Result<(), InspectError> {
+        if self.is_cancelled() {
+            Err(InspectError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn report(&self, stage: InspectStage, current: usize, total: Option<usize>) {
+        if let Some(progress) = self.progress {
+            progress(InspectProgress {
+                stage,
+                current,
+                total,
+            });
+        }
+    }
+}
 
 pub fn inspect_path(path: &Path, deep: bool) -> Result<Report, String> {
     let rules = RuleSet::runtime_default()?;
     inspect_path_with_rules(path, deep, &rules)
 }
 
+/// Inspect with the runtime default rules while reporting progress and
+/// honoring cancellation.
+pub fn inspect_path_with_control(
+    path: &Path,
+    deep: bool,
+    control: InspectControl<'_>,
+) -> Result<Report, InspectError> {
+    let rules = RuleSet::runtime_default().map_err(InspectError::Failed)?;
+    inspect_path_with_options(path, deep, &rules, control)
+}
+
 pub fn inspect_path_with_rules(path: &Path, deep: bool, rules: &RuleSet) -> Result<Report, String> {
+    inspect_path_with_options(path, deep, rules, InspectControl::default())
+        .map_err(InspectError::into_message)
+}
+
+pub fn inspect_path_with_options(
+    path: &Path,
+    deep: bool,
+    rules: &RuleSet,
+    control: InspectControl<'_>,
+) -> Result<Report, InspectError> {
     let mut report = if path.is_dir() {
-        inspect_dir(path, deep, rules)
+        inspect_dir(path, deep, rules, control)?
     } else if path
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case("torrent"))
     {
-        inspect_torrent(path, rules)
+        inspect_torrent(path, rules, control)?
     } else {
-        return Err("输入必须是目录或 .torrent 文件".into());
-    }?;
+        return Err(InspectError::Failed(
+            "输入必须是目录或 .torrent 文件".into(),
+        ));
+    };
+    control.report(InspectStage::Summarizing, 0, None);
+    control.check()?;
     rules.apply(&mut report);
     Ok(report)
 }
 
-fn inspect_torrent(path: &Path, rules: &RuleSet) -> Result<Report, String> {
-    let t = torrent::load(path)?;
+fn inspect_torrent(
+    path: &Path,
+    rules: &RuleSet,
+    control: InspectControl<'_>,
+) -> Result<Report, InspectError> {
+    control.check()?;
+    let t = torrent::load(path).map_err(InspectError::Failed)?;
     let mut r = Report {
         input: path.display().to_string(),
         kind: "torrent".into(),
@@ -60,7 +174,7 @@ fn inspect_torrent(path: &Path, rules: &RuleSet) -> Result<Report, String> {
     check_torrent_rules(&mut r, path, rules);
     check_trackers(&mut r, rules);
     crate::layout::check(path, &mut r, rules);
-    duplicates_by_size(&mut r, false);
+    duplicates_by_size(&mut r, false, control)?;
     Ok(r)
 }
 
@@ -172,34 +286,59 @@ fn check_trackers(r: &mut Report, rules: &RuleSet) {
     }
 }
 
-fn enumerate(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut out = WalkDir::new(root)
+fn enumerate(root: &Path, control: InspectControl<'_>) -> Result<Vec<PathBuf>, InspectError> {
+    let mut out = Vec::new();
+    for (index, entry) in WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_map(|entry| match entry {
-            Ok(entry) if entry.file_type().is_file() => Some(Ok(entry.into_path())),
-            Ok(_) => None,
-            Err(error) => Some(Err(format!("无法枚举 {}: {error}", root.display()))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        .enumerate()
+    {
+        if index.is_multiple_of(64) {
+            control.check()?;
+            control.report(InspectStage::Enumerating, index, None);
+        }
+        match entry {
+            Ok(entry) if entry.file_type().is_file() => out.push(entry.into_path()),
+            Ok(_) => {}
+            Err(error) => {
+                return Err(InspectError::Failed(format!(
+                    "无法枚举 {}: {error}",
+                    root.display()
+                )));
+            }
+        }
+    }
+    control.check()?;
     out.sort();
+    control.report(InspectStage::Enumerating, out.len(), None);
     Ok(out)
 }
 
-fn inspect_dir(path: &Path, deep: bool, rules: &RuleSet) -> Result<Report, String> {
-    let paths = enumerate(path)?;
+fn inspect_dir(
+    path: &Path,
+    deep: bool,
+    rules: &RuleSet,
+    control: InspectControl<'_>,
+) -> Result<Report, InspectError> {
+    let paths = enumerate(path, control)?;
+    let total = paths.len();
     let mut r = Report {
         input: path.display().to_string(),
         kind: "directory".into(),
         ..Default::default()
     };
-    for p in paths {
+    control.report(InspectStage::CheckingFiles, 0, Some(total));
+    for (index, p) in paths.into_iter().enumerate() {
+        control.check()?;
         let rel = p
             .strip_prefix(path)
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        let size = p.metadata().map_err(|e| e.to_string())?.len();
+        let size = p
+            .metadata()
+            .map_err(|error| InspectError::Failed(error.to_string()))?
+            .len();
         let mut entry = FileEntry {
             path: rel.clone(),
             size,
@@ -211,11 +350,13 @@ fn inspect_dir(path: &Path, deep: bool, rules: &RuleSet) -> Result<Report, Strin
             deep_file_checks(&p, &rel, &mut entry, &mut r.issues, &mut r.ass, rules);
         }
         r.files.push(entry);
+        control.report(InspectStage::CheckingFiles, index + 1, Some(total));
     }
+    control.check()?;
     validate_directory_names(path, &mut r, rules);
     crate::layout::check(path, &mut r, rules);
     check_ass_summary(&mut r);
-    duplicates_by_size(&mut r, deep);
+    duplicates_by_size(&mut r, deep, control)?;
     Ok(r)
 }
 
@@ -977,7 +1118,12 @@ fn check_ass_summary(r: &mut Report) {
         }
     }
 }
-fn duplicates_by_size(r: &mut Report, with_crc: bool) {
+fn duplicates_by_size(
+    r: &mut Report,
+    with_crc: bool,
+    control: InspectControl<'_>,
+) -> Result<(), InspectError> {
+    control.check()?;
     let mut groups: BTreeMap<(u64, String), Vec<String>> = BTreeMap::new();
     for f in &r.files {
         let e = Path::new(&f.path)
@@ -986,18 +1132,40 @@ fn duplicates_by_size(r: &mut Report, with_crc: bool) {
             .unwrap_or_default();
         groups.entry((f.size, e)).or_default().push(f.path.clone());
     }
+    let verify_contents = with_crc && r.kind == "directory";
+    let crc_candidates: usize = if verify_contents {
+        groups
+            .values()
+            .filter(|files| files.len() > 1)
+            .map(Vec::len)
+            .sum()
+    } else {
+        0
+    };
+    if crc_candidates > 0 {
+        control.report(InspectStage::CheckingDuplicates, 0, Some(crc_candidates));
+    }
+    let mut processed = 0usize;
     for ((size, _), files) in groups {
         if files.len() < 2 {
             continue;
         }
         r.duplicate_candidates += 1;
-        if with_crc && r.kind == "directory" {
+        if verify_contents {
             let mut crc_groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
             for rel in files {
+                control.check()?;
                 let p = Path::new(&r.input).join(&rel);
-                if let Ok(crc) = crc32_file(&p) {
+                if let Ok(crc) = crc32_file_with_cancel(&p, control.cancel) {
                     crc_groups.entry(crc).or_default().push(rel)
                 }
+                control.check()?;
+                processed += 1;
+                control.report(
+                    InspectStage::CheckingDuplicates,
+                    processed,
+                    Some(crc_candidates),
+                );
             }
             for (crc, fs) in crc_groups {
                 if fs.len() > 1 {
@@ -1016,6 +1184,7 @@ fn duplicates_by_size(r: &mut Report, with_crc: bool) {
             })
         }
     }
+    Ok(())
 }
 
 pub fn compare_torrents(a: &Path, b: &Path) -> Result<String, String> {
@@ -1205,6 +1374,65 @@ max_path_chars = 3
         let path = std::env::temp_dir().join(format!("ati-{label}-{nonce}"));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn progress_reports_enumerated_and_checked_file_counts() {
+        let directory = temporary_directory("progress");
+        for index in 0..3 {
+            fs::write(directory.join(format!("{index}.mkv")), [0u8; 4]).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let events = std::sync::Mutex::new(Vec::new());
+        let progress = |event: InspectProgress| events.lock().unwrap().push(event);
+        inspect_path_with_options(
+            &directory,
+            false,
+            &rules(),
+            InspectControl::new(&cancel, &progress),
+        )
+        .unwrap();
+        let events = events.into_inner().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.stage == InspectStage::Enumerating && event.current == 3)
+        );
+        assert!(events.iter().any(|event| {
+            event.stage == InspectStage::CheckingFiles
+                && event.current == 3
+                && event.total == Some(3)
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|event| event.stage == InspectStage::Summarizing)
+        );
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn cancellation_stops_a_directory_scan() {
+        let directory = temporary_directory("cancel");
+        for index in 0..4 {
+            fs::write(directory.join(format!("{index}.mkv")), [0u8; 4]).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let progress = |event: InspectProgress| {
+            if event.stage == InspectStage::CheckingFiles && event.current >= 1 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let result = inspect_path_with_options(
+            &directory,
+            false,
+            &rules(),
+            InspectControl::new(&cancel, &progress),
+        );
+        assert!(matches!(result, Err(InspectError::Cancelled)));
+
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

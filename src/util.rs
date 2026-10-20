@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const MAGNET_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
@@ -37,10 +38,17 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 }
 
 pub fn crc32_file(path: &Path) -> io::Result<u32> {
+    crc32_file_with_cancel(path, None)
+}
+
+pub fn crc32_file_with_cancel(path: &Path, cancel: Option<&AtomicBool>) -> io::Result<u32> {
     let mut f = File::open(path)?;
     let mut hasher = crc32fast::Hasher::new();
     let mut buf = [0u8; 65536];
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;

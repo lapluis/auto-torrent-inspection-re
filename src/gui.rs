@@ -1,6 +1,6 @@
 //! Native Windows GUI front-end backed by Win32 common controls.
 use crate::{
-    inspect_path,
+    inspect::{InspectControl, InspectError, InspectProgress, InspectStage},
     model::{Issue, Report, Severity},
     util::human_size,
 };
@@ -9,6 +9,11 @@ use std::{
     cell::RefCell,
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
 };
 use windows_sys::Win32::UI::{
     HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext},
@@ -69,6 +74,16 @@ struct AppState {
     current_path: Option<PathBuf>,
     report: Option<Report>,
     row_colors: Vec<(u32, u32)>,
+    scanning: bool,
+}
+
+/// Data exchanged between a background inspection and the UI thread.
+#[derive(Default)]
+struct ScanShared {
+    cancel: AtomicBool,
+    progress: Mutex<Option<InspectProgress>>,
+    result: Mutex<Option<(PathBuf, Result<Report, InspectError>)>>,
+    notice_pending: AtomicBool,
 }
 
 struct AtiApp {
@@ -86,7 +101,9 @@ struct AtiApp {
     current_path: nwg::TextInput,
     results: nwg::ListView,
     status: nwg::StatusBar,
+    notice: nwg::Notice,
     state: RefCell<AppState>,
+    scan: RefCell<Option<Arc<ScanShared>>>,
     event_handler: RefCell<Option<nwg::EventHandler>>,
     draw_handler: RefCell<Option<nwg::RawEventHandler>>,
 }
@@ -114,6 +131,7 @@ impl AtiApp {
         let mut current_path = nwg::TextInput::default();
         let mut results = nwg::ListView::default();
         let mut status = nwg::StatusBar::default();
+        let mut notice = nwg::Notice::default();
 
         build_button(&mut load_torrent, &window, "载入种子", 12)?;
         build_button(&mut load_folder, &window, "载入目录", 50)?;
@@ -194,6 +212,8 @@ impl AtiApp {
             .parent(&window)
             .build(&mut status)?;
 
+        nwg::Notice::builder().parent(&window).build(&mut notice)?;
+
         let app = Rc::new(Self {
             window,
             load_torrent,
@@ -209,19 +229,22 @@ impl AtiApp {
             current_path,
             results,
             status,
+            notice,
             state: RefCell::new(AppState {
                 current_path: initial_path,
                 ..Default::default()
             }),
+            scan: RefCell::new(None),
             event_handler: RefCell::new(None),
             draw_handler: RefCell::new(None),
         });
         app.bind_events()?;
         app.layout();
-        if app.state.borrow().current_path.is_some() {
+        let has_initial_path = app.state.borrow().current_path.is_some();
+        if has_initial_path {
             app.inspect_current();
         } else {
-            app.set_loaded(false);
+            app.sync_controls();
         }
         Ok(app)
     }
@@ -232,7 +255,11 @@ impl AtiApp {
             nwg::full_bind_event_handler(&self.window.handle, move |event, data, handle| {
                 let Some(app) = weak.upgrade() else { return };
                 match event {
-                    nwg::Event::OnWindowClose => nwg::stop_thread_dispatch(),
+                    nwg::Event::OnWindowClose => {
+                        app.cancel_scan();
+                        nwg::stop_thread_dispatch();
+                    }
+                    nwg::Event::OnNotice => app.on_notice(),
                     nwg::Event::OnResize if handle == app.window.handle => app.layout(),
                     nwg::Event::OnFileDrop if handle == app.window.handle => {
                         if let Some(path) = data.on_file_drop().files().first() {
@@ -246,7 +273,12 @@ impl AtiApp {
                         app.choose_folder()
                     }
                     nwg::Event::OnButtonClick if handle == app.refresh.handle => {
-                        app.inspect_current()
+                        let scanning = app.state.borrow().scanning;
+                        if scanning {
+                            app.cancel_scan();
+                        } else {
+                            app.inspect_current();
+                        }
                     }
                     nwg::Event::OnButtonClick if handle == app.info.handle => app.show_info(),
                     nwg::Event::OnButtonClick if handle == app.compare.handle => {
@@ -370,12 +402,36 @@ impl AtiApp {
         }
     }
 
-    fn set_loaded(&self, loaded: bool) {
-        self.refresh.set_enabled(loaded);
-        self.info.set_enabled(loaded);
-        self.category.set_enabled(loaded);
-        self.show_all.set_enabled(loaded);
-        self.fix_cue.set_enabled(loaded);
+    fn sync_controls(&self) {
+        let state = self.state.borrow();
+        let scanning = state.scanning;
+        let loaded = state.report.is_some();
+        let torrent = state
+            .report
+            .as_ref()
+            .is_some_and(|report| report.kind == "torrent");
+        let duplicates = state
+            .report
+            .as_ref()
+            .is_some_and(|report| report.duplicate_candidates > 0);
+        drop(state);
+
+        self.load_torrent.set_enabled(!scanning);
+        self.load_folder.set_enabled(!scanning);
+        self.refresh
+            .set_text(if scanning { "取消检查" } else { "刷新" });
+        self.refresh.set_enabled(scanning || loaded);
+        self.info.set_enabled(!scanning && loaded);
+        self.category.set_enabled(!scanning && loaded);
+        self.show_all.set_enabled(!scanning && loaded);
+        self.fix_cue.set_enabled(!scanning && loaded && !torrent);
+        self.compare.set_enabled(!scanning && loaded);
+        self.tree.set_enabled(!scanning && loaded);
+        self.torrent_diff
+            .set_enabled(!scanning && loaded && torrent);
+        self.compare.set_visible(duplicates);
+        self.tree.set_visible(torrent);
+        self.torrent_diff.set_visible(torrent);
     }
 
     fn choose_torrent(&self) {
@@ -408,45 +464,127 @@ impl AtiApp {
     }
 
     fn load_path(&self, path: PathBuf) {
-        self.state.borrow_mut().current_path = Some(path);
-        self.inspect_current();
+        self.begin_scan(path);
     }
 
     fn inspect_current(&self) {
-        let Some(path) = self.state.borrow().current_path.clone() else {
+        let path = self.state.borrow().current_path.clone();
+        if let Some(path) = path {
+            self.begin_scan(path);
+        }
+    }
+
+    fn begin_scan(&self, path: PathBuf) {
+        let shared = Arc::new(ScanShared::default());
+        if let Some(previous) = self.scan.borrow_mut().replace(Arc::clone(&shared)) {
+            previous.cancel.store(true, Ordering::Relaxed);
+        }
+        self.state.borrow_mut().scanning = true;
+        self.current_path.set_text(&path.display().to_string());
+        self.status.set_text(0, "正在检查，请稍候…");
+        self.sync_controls();
+
+        let sender = self.notice.sender();
+        thread::spawn(move || {
+            let progress_shared = Arc::clone(&shared);
+            let progress_sender = sender;
+            let progress = move |progress: InspectProgress| {
+                if let Ok(mut slot) = progress_shared.progress.lock() {
+                    *slot = Some(progress);
+                }
+                if !progress_shared.notice_pending.swap(true, Ordering::AcqRel) {
+                    progress_sender.notice();
+                }
+            };
+            let control = InspectControl::new(&shared.cancel, &progress);
+            let result = crate::inspect_path_with_control(&path, true, control);
+            if let Ok(mut slot) = shared.result.lock() {
+                *slot = Some((path, result));
+            }
+            sender.notice();
+        });
+    }
+
+    fn cancel_scan(&self) {
+        let shared = self.scan.borrow().as_ref().cloned();
+        let Some(shared) = shared else {
             return;
         };
-        self.status.set_text(0, "正在检查，请稍候…");
-        self.window.set_enabled(false);
-        match inspect_path(&path, true) {
-            Ok(report) => {
-                let torrent_mode = report.kind == "torrent";
-                let title = report
-                    .torrent
-                    .as_ref()
-                    .map(|metadata| metadata.name.clone())
-                    .unwrap_or_else(|| path.display().to_string());
-                self.window
-                    .set_text(&format!("Auto Torrent Inspection — {title}"));
-                self.current_path.set_text(&path.display().to_string());
-                self.info
-                    .set_text(if torrent_mode { "Tracker" } else { "Fonts" });
-                self.compare.set_visible(report.duplicate_candidates > 0);
-                self.tree.set_visible(torrent_mode);
-                self.torrent_diff.set_visible(torrent_mode);
-                self.category.set_collection(categories(&report));
-                self.category.set_selection(Some(0));
-                self.state.borrow_mut().report = Some(report);
-                self.set_loaded(true);
-                self.fix_cue.set_enabled(!torrent_mode);
-                self.update_rows();
+        shared.cancel.store(true, Ordering::Relaxed);
+        self.status.set_text(0, "正在取消检查…");
+        self.refresh.set_enabled(false);
+    }
+
+    fn on_notice(&self) {
+        let shared = self.scan.borrow().as_ref().cloned();
+        let Some(shared) = shared else {
+            return;
+        };
+        let result = shared.result.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((path, result)) = result {
+            self.finish_scan(path, result);
+            return;
+        }
+        let progress = shared.progress.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(progress) = progress {
+            shared.notice_pending.store(false, Ordering::Release);
+            self.status.set_text(0, &progress_text(progress));
+            // Handle a value written between taking it and clearing the flag.
+            if let Some(progress) = shared.progress.lock().ok().and_then(|mut slot| slot.take()) {
+                self.status.set_text(0, &progress_text(progress));
             }
-            Err(error) => {
+        }
+    }
+
+    fn finish_scan(&self, path: PathBuf, result: Result<Report, InspectError>) {
+        self.scan.borrow_mut().take();
+        self.state.borrow_mut().scanning = false;
+        match result {
+            Ok(report) => self.apply_report(path, report),
+            Err(InspectError::Cancelled) => {
+                self.restore_path_text();
+                self.status.set_text(0, "已取消检查");
+            }
+            Err(InspectError::Failed(error)) => {
+                self.restore_path_text();
                 nwg::modal_error_message(&self.window, "载入失败", &error);
                 self.status.set_text(0, "载入失败");
             }
         }
-        self.window.set_enabled(true);
+        self.sync_controls();
+    }
+
+    fn apply_report(&self, path: PathBuf, report: Report) {
+        let torrent_mode = report.kind == "torrent";
+        let title = report
+            .torrent
+            .as_ref()
+            .map(|metadata| metadata.name.clone())
+            .unwrap_or_else(|| path.display().to_string());
+        self.window
+            .set_text(&format!("Auto Torrent Inspection — {title}"));
+        self.current_path.set_text(&path.display().to_string());
+        self.info
+            .set_text(if torrent_mode { "Tracker" } else { "Fonts" });
+        self.category.set_collection(categories(&report));
+        self.category.set_selection(Some(0));
+        {
+            let mut state = self.state.borrow_mut();
+            state.current_path = Some(path);
+            state.report = Some(report);
+        }
+        self.update_rows();
+    }
+
+    fn restore_path_text(&self) {
+        let text = self
+            .state
+            .borrow()
+            .current_path
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "未载入目录或种子".into());
+        self.current_path.set_text(&text);
     }
 
     fn selected_category(&self) -> String {
@@ -731,6 +869,25 @@ fn result_column_widths(client_width: i32, scale_factor: f64) -> [isize; 3] {
     let size = desired_size.clamp(1, (available - path - 1).max(1));
     let name = (available - path - size).max(1);
     [path as isize, name as isize, size as isize]
+}
+
+fn progress_text(progress: InspectProgress) -> String {
+    match progress.stage {
+        InspectStage::Enumerating => format!("正在枚举文件… 已发现 {}", progress.current),
+        InspectStage::CheckingFiles => match progress.total {
+            Some(total) if total > 0 => {
+                format!("正在检查文件 {}/{}…", progress.current, total)
+            }
+            _ => "正在检查文件…".to_owned(),
+        },
+        InspectStage::CheckingDuplicates => match progress.total {
+            Some(total) if total > 0 => {
+                format!("正在校验重复文件 {}/{}…", progress.current, total)
+            }
+            _ => "正在校验重复文件…".to_owned(),
+        },
+        InspectStage::Summarizing => "正在汇总检查结果…".to_owned(),
+    }
 }
 
 fn split_path(path: &str) -> (&str, &str) {
