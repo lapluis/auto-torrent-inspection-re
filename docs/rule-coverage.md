@@ -11,4 +11,6 @@
 | 专辑 | 目录格式与实际文件、Hi-Res 与 FLAC、基于 CUE 引用区分整轨/分轨、整轨 metadata、分轨嵌入封面、CUE、LOG、Cover、禁止杂项 | 曲目完整性、来源、假无损、降采样、多版本取舍 |
 | 扫图 | JPG 扩展名、WebP 最大边、无意义名称连续编号、基本目录/归档约束 | 扫描/电子图来源类型、转码质量、视觉质量和修图判断 |
 
-所有诊断都有稳定的 `code`，CLI `--json` 可供 CI 或后续 GUI 分类使用。`Error` 代表明确违反硬规则，`Warning` 表示规范允许例外或缺少足够上下文。
+所有诊断都有稳定的 `code`，CLI `--json` 可供 CI 或后续 GUI 分类使用。`Error` 代表明确违反硬规则，`Warning` 表示规范允许例外或缺少足够上下文。CLI 在存在 `Error` 时退出码为 `1`，仅存在 `Warning` 时为 `0`。
+
+规则开关、严重级别覆盖和阈值配置见 [rules-config.md](rules-config.md)；与原版 C# ATI 的移植状态见 [original-functionality.md](original-functionality.md)。

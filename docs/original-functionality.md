@@ -1,22 +1,24 @@
 # 旧版与 Rust ATI 功能对照
 
-核对日期：2026-10-20。依据本机旧版 C# 源码和新版 Rust 源码；“已实现”表示有实际检查/操作入口，不表示所有交互与原版一致。
+核对日期：2026-10-21。依据本机旧版 C# 源码和新版 Rust 源码；“已实现”表示有实际检查/操作入口，不表示所有交互与原版一致。
+
+状态说明：**已实现** 表示功能与入口均可用；**部分** 表示仅覆盖主要路径或交互弱于原版；**尚未移植** 表示 Rust 版没有对应入口。规范覆盖范围见 [rule-coverage.md](rule-coverage.md)，规则开关见 [rules-config.md](rules-config.md)。
 
 | 功能 | 旧版实现 | Rust 状态与入口 |
 |---|---|---|
 | 目录、torrent、拖放输入 | Form1 | 已实现；单文件 torrent 也可解析 |
 | tracker、comment/source、private、info hash、magnet | TorrentData | 已实现，报告/JSON 与 Tracker 窗口 |
 | 命名、目录、路径长度、异常字符、空文件 | Description.* | 已实现，可通过 TOML 调整 |
-| 正片/特典序号缺失 | FileOrderMissingInspection | 本次补齐 episode-numbering，按目录、组名、标题、类型分组；不推断最后一集 |
+| 正片/特典序号缺失 | FileOrderMissingInspection | 已实现 episode-numbering，按目录、组名、标题、类型分组；不推断最后一集 |
 | 文件签名 | FileHeader | 已实现常见格式；签名字典并非完全一致 |
 | FLAC 压缩率、Hi-Res、封面 | FlacData | 已实现，另有专辑格式、整轨/分轨规则 |
-| PNG 位深、压缩率 | PngData | 本次补齐 PNG 压缩率与阈值；索引色不估算 |
+| PNG 位深、压缩率 | PngData | 已实现 PNG 压缩率与阈值；索引色不估算 |
 | CUE 编码、引用检查 | CueCurer/EncodingDetector | 已实现检查；旧编码的自动识别置信度尚未等价移植 |
-| CUE 修复 | CueFix | 本次补齐 CLI 预览/--apply 与 GUI 预览确认；保留 .bak；旧编码须显式指定 |
+| CUE 修复 | CueFix | 已实现 CLI 预览/--apply 与 GUI 预览确认；保留 .bak；旧编码须显式指定 |
 | LOG 签名 | LogChecker | 已实现 EAC，另支持 XLD |
-| ASS 字体、Style、mod tag | AssCheck | 已实现；7Z/ZIP 内字体名称读取、缺失字体和层级检查已有实现，旧文档“尚未移植”已过时 |
+| ASS 字体、Style、mod tag | AssCheck | 已实现；支持 7Z/ZIP 内字体名称读取、缺失字体和打包层级检查 |
 | 重复文件 | FormFileDup | 已实现大小+扩展名候选及 CRC32；桌面“重复文件”入口 |
-| 种子差异 | TreeViewForm | 已有 CLI compare；本次补齐桌面“对比种子”入口 |
+| 种子差异 | TreeViewForm | 已实现 CLI compare 与桌面“对比种子”入口 |
 | 文件结构浏览 | TreeViewForm | 部分：目前文本清单，不是可展开树；大清单显示截断 |
 | 分类/显示全部 | Form1 | 已实现，但原版编码置信度、独立日志窗口尚缺 |
 | 本地文件右键打开/定位/删除 | Form1 | 尚未移植 |
@@ -24,7 +26,7 @@
 | WebP readme 生成 | btnWebP_Click | 尚未移植；原版存在处理函数，入口是否可见取决于原版逻辑 |
 | 异步 CRC、取消/进度 | FormFileDup | 已实现；GUI 在后台线程检查，状态栏显示枚举、逐文件和 CRC 进度；检查期间“刷新”变为“取消检查”，取消后保留上一次报告 |
 
-## 本次修复边界
+## 检查与修复边界
 
 普通检查保持只读。CUE 修复只改变编码/BOM 和有唯一匹配的 FILE 音频引用，不清除注释或改写曲目。CLI 默认仅预览，--apply 才写入；GUI 保存前显示修改预览。已有备份、引用歧义或无法可靠解码时拒绝操作。
 

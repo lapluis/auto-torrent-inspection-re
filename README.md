@@ -1,46 +1,108 @@
 # ATI
 
-这是 [vcb-s/auto-torrent-inspection](https://github.com/vcb-s/auto-torrent-inspection) 的 Rust 复刻。核心检查逻辑不依赖 .NET，也不仅限于 Windows；桌面界面使用 native-windows-gui 封装的 Win32 原生控件和系统对话框。
+[Auto Torrent Inspection](https://github.com/vcb-s/auto-torrent-inspection) 的 Rust 复刻。用于检查 VCB-S 风格的发布目录与 BitTorrent 种子；核心检查不依赖 .NET，Windows 桌面界面使用 Win32 原生控件，同时提供 CLI 与 JSON 输出。
 
 ## 功能
 
-- 解析 bencode 和单/多文件 torrent，兼容 `name.utf-8`、声明编码和常见 GBK 老种子
-- 展示 tracker 分层列表、comment/source、创建者、私有标记、piece size、SHA-1 info hash 和 magnet 链接
-- 按现行制种规范检查 BitTorrent V1、完整路径排序、UTF-8 名称、public 标记、4/8/16 MiB 区块、版本化种子文件名以及 announce/Tracker 一致性
-- 检查 VCB-S 风格命名、路径长度、组合/零宽字符、空文件、文件签名
-- 检查 CUE 的 UTF-8 BOM、音频文件引用和 comment；仅被 CUE 引用的 FLAC/WavPack 按整轨处理
-- 自动区分 EAC、XLD 与未知日志；校验 EAC 的 Rijndael-256 和 XLD 的完整性签名
-- 解析 Matroska 轨道和章节，检查语言、Default、逐行扫描、章节起点/编号/语言，并核对文件名中的视频/音频格式与轨道数量
-- 提取 FLAC STREAMINFO、PICTURE 与 Vorbis Comment，核对专辑 Hi-Res 声明；无对应 CUE 的 FLAC 按分轨检查嵌入封面
-- MKA 文件名继承同目录同名 MKV，不再重复执行 MKV 文件名声明检查
-- 检查专辑格式声明、Cover、禁止文件以及扫图扩展名、尺寸和连续编号
-- 检查 ASS UTF-8 BOM、CRLF、Aegisub 隐私字段、字体、Style 和 mod 标签；解析 7Z/ZIP 内部 TTF/OTF 名称并报告缺失字体和错误打包层级
-- 按大小+扩展名发现重复文件；本地深度扫描再以标准 CRC32 确认
-- 检查正片/特典序号缺失、PNG 压缩率（可配置阈值）
-- CUE 修复支持预览、显式保存及 .bak 备份
-- 比较两个 torrent 的文件树（CLI 与桌面入口）
-- 桌面检查在后台线程执行，状态栏显示枚举/逐文件/CRC 进度，可随时取消
-- 人类可读报告及 `--json` 自动化输出
-- 通过 TOML 配置规则开关、严重级别、命名表达式、允许列表和检查阈值
+### 种子与制种
 
-## 使用
+- 解析 bencode 与单/多文件 torrent，兼容 `name.utf-8`、声明编码和常见 GBK 老种子
+- 展示 Tracker 分层、comment/source、创建者、私有标记、piece size、SHA-1 info hash 与 magnet
+- 检查 BitTorrent V1、完整路径排序、UTF-8 名称、public 标记、4/8/16 MiB 区块、版本化种子文件名与 announce/Tracker 一致性
+
+### 目录、媒体与字幕
+
+- 检查 VCB-S 命名、路径长度、组合/零宽字符、空文件与文件签名
+- 解析 Matroska 轨道和章节，检查语言、Default、逐行扫描、章节起点/编号/语言，并核对文件名中的视频/音频格式与轨道数量；MKA 继承同目录同名 MKV 的命名
+- 检查 ASS 的 UTF-8 BOM、CRLF、Aegisub 隐私字段、字体、Style 与 mod 标签；读取 7Z/ZIP 内 TTF/OTF 名称并报告缺失字体和错误打包层级
+- 检查 PNG 压缩率（阈值可配置）与 WEBP 最大边
+
+### 专辑与扫图
+
+- 检查 CUE 的 UTF-8 BOM、音频引用和 comment；仅被 CUE 引用的 FLAC/WavPack 按整轨处理
+- 自动区分 EAC、XLD 与未知日志，校验 EAC 的 Rijndael-256 和 XLD 完整性签名
+- 提取 FLAC STREAMINFO、PICTURE 与 Vorbis Comment，核对 Hi-Res 声明；无对应 CUE 的 FLAC 按分轨检查嵌入封面
+- 检查专辑格式、Cover、禁止文件，以及扫图扩展名、尺寸和连续编号
+- 按大小+扩展名发现重复文件；本地深度扫描再以标准 CRC32 确认
+
+### 工作流
+
+- 桌面检查在后台线程执行，状态栏显示枚举、逐文件和 CRC 进度，可随时取消
+- 检查正片/特典序号缺失；比较两个 torrent 的文件树
+- CUE 修复支持预览、显式保存及 `.bak` 备份
+- 人类可读报告与 `--json` 自动化输出
+- 通过 TOML 调整规则开关、严重级别、命名表达式、允许列表和阈值
+
+## 环境要求
+
+- 构建：Rust 1.88 或更新版本（edition 2024；代码使用 `slice::as_chunks`）
+- 核心检查与 CLI 不依赖 .NET 或 Win32；桌面程序仅支持 Windows
+
+## 安装与构建
 
 ```powershell
+git clone https://github.com/lapluis/auto-torrent-inspection-re.git
+cd auto-torrent-inspection-re
 cargo build --release
-# 双击 target\release\ati.exe 打开桌面界面，也可把目录/torrent 拖到窗口或 exe 上
-target\release\ati-cli.exe "D:\path\to\release"
-target\release\ati-cli.exe --json "D:\path\to\file.torrent"
-target\release\ati-cli.exe --config .\my-rules.toml "D:\path\to\release"
-target\release\ati-cli.exe check-config .\my-rules.toml
-target\release\ati-cli.exe print-config > my-rules.toml
-target\release\ati-cli.exe compare old.torrent new.torrent
 ```
 
-`ati.exe` 是 Windows GUI 子系统程序，双击不会创建控制台窗口；`ati-cli.exe` 是独立的控制台程序。CLI 检查发现严重问题时退出码为 `1`，输入/解析失败为 `2`，其余为 `0`。`--fast` 会跳过本地文件内容读取。
+构建产物：
 
-## TOML 规则配置
+- `target\release\ati.exe`：Windows 桌面程序（GUI 子系统，双击不创建控制台）
+- `target\release\ati-cli.exe`：命令行程序
 
-完整默认配置位于 [`ati-rules.toml`](ati-rules.toml)。外部配置采用覆盖模式，只需填写需要改变的字段；其他字段会继承内置默认值。例如：
+开发时可直接运行 `cargo run --release`（默认启动 `ati`）；运行 CLI 使用 `cargo run --release --bin ati-cli -- --help`。
+
+## 快速开始
+
+### 桌面程序
+
+```powershell
+target\release\ati.exe
+target\release\ati.exe "D:\path\to\release"
+```
+
+也可以把目录或 `.torrent` 拖到窗口或 `ati.exe` 上。检查期间：
+
+- 状态栏显示当前阶段与进度，“刷新”按钮变为“取消检查”
+- 取消后保留上一次报告；拖入新的目录或种子会取消当前任务
+- 左侧分类与“显示全部”用于筛选问题/文件列表
+- “重复文件”“查看结构”“对比种子…”和“修复 CUE…”是独立操作
+
+### 命令行
+
+```powershell
+target\release\ati-cli.exe "D:\path\to\release"
+target\release\ati-cli.exe --json "D:\path\to\file.torrent"
+target\release\ati-cli.exe --fast "D:\path\to\release"
+target\release\ati-cli.exe --config .\my-rules.toml "D:\path\to\release"
+```
+
+| 命令 | 作用 |
+|---|---|
+| `ati-cli <目录\|种子.torrent>` | 检查目录或 torrent |
+| `ati-cli --json <路径>` | 输出机器可读 JSON |
+| `ati-cli --fast <路径>` | 本地目录仅做轻量检查，不读取文件内容 |
+| `ati-cli compare <旧> <新>` | 比较两个 torrent 的文件树 |
+| `ati-cli fix-cue [--encoding 编码] [--apply] <CUE>` | 预览/保存 CUE 修复 |
+| `ati-cli check-config <规则.toml>` | 验证配置 |
+| `ati-cli print-config` | 输出完整内置配置 |
+
+退出码：`0` 未发现错误；`1` 发现 `error` 级问题；`2` 输入、解析或配置失败。`warning` 不影响退出码。
+
+CUE 修复默认只预览；添加 `--apply` 才写入 UTF-8 BOM 文本并创建不覆盖的 `.bak` 备份。旧编码需用 `--encoding` 指定：
+
+```powershell
+target\release\ati-cli.exe fix-cue "D:\release\Disc.cue"
+target\release\ati-cli.exe fix-cue --encoding shift_jis "D:\release\Disc.cue"
+target\release\ati-cli.exe fix-cue --encoding shift_jis --apply "D:\release\Disc.cue"
+```
+
+桌面“修复 CUE…”会先显示修改预览，确认后才保存。
+
+## 规则配置
+
+完整默认配置位于 [`ati-rules.toml`](ati-rules.toml)。外部配置采用覆盖模式，只需写差异项；未知字段、未知规则代码、非法正则表达式和不合理阈值会被拒绝。
 
 ```toml
 [limits]
@@ -51,24 +113,63 @@ enabled = false
 severity = "info"
 ```
 
-CLI 使用 `--config <路径>` 显式选择配置，`check-config` 可在检查资源前验证配置，`print-config` 可导出当前版本的完整内置配置。桌面版依次查找 `ATI_RULES_CONFIG` 环境变量指定的文件、程序同目录的 `ati-rules.toml`，找不到时使用编译进程序的默认配置。未知字段、未知规则代码、非法正则表达式和不合理阈值会被拒绝。详细结构与扩展方式见 [`docs/rules-config.md`](docs/rules-config.md)。
+加载顺序：
 
-## 与原版的差异
+- CLI：`--config <路径>` 显式指定，否则使用内置配置
+- 桌面版与库默认入口：`ATI_RULES_CONFIG` 环境变量 → 程序同目录的 `ati-rules.toml` → 编译内置配置
+- `check-config` 验证配置；`print-config` 导出当前二进制的完整默认配置
 
-Rust 版将 WinForms 表格重构为 native-windows-gui/Win32 报告窗口和 CLI/JSON 报告；`ati.exe` 是 Windows GUI 子系统程序，因此启动时不会弹出控制台。原版 UI 的直接删除文件、在线下载 torrent、扫描时自动覆写 CUE 等操作没有放进检查核心；它们属于有副作用的功能。
+> **Windows PowerShell 5.1 注意**：`print-config > my-rules.toml` 会写成 UTF-16，导致配置无法读取。请使用 `ati-cli print-config | Set-Content -Encoding utf8 my-rules.toml`，或在 `cmd.exe` 中重定向。
 
-MP4 的轨道级检查暂未内置；当前只检查其文件签名与命名。需要编码 Profile、色彩参数、精确帧率、音画同步、图像内容或假无损判定时，仍应配合 MPNG 和人工检查。详细边界见 [规则覆盖表](docs/rule-coverage.md)。
+详细结构、区域说明和新增规则流程见 [`docs/rules-config.md`](docs/rules-config.md)。
 
-本项目沿用原项目 GPL-3.0-only 许可证。
+## 文档
 
-## CUE 修复与功能对照
+| 文档 | 内容 |
+|---|---|
+| [`docs/rule-coverage.md`](docs/rule-coverage.md) | 自动检查范围与仍需人工检查的项目 |
+| [`docs/rules-config.md`](docs/rules-config.md) | TOML 配置结构、加载顺序与新增规则 |
+| [`docs/original-functionality.md`](docs/original-functionality.md) | 与原版 C# ATI 的功能对照及剩余缺口 |
+
+## 与原版的差异与边界
+
+- 桌面界面从 WinForms 改为 Win32 原生控件；报告以列表窗口、CLI 和 JSON 呈现
+- 原有界面的直接删除文件、URL 下载种子、扫描时自动覆写 CUE 等有副作用操作未放入检查核心；CUE 修复需要显式预览与保存
+- “查看结构”目前是文本清单，不是可展开的文件树；大清单会截断
+- 本地文件右键打开/定位/删除、URL 下载和 WebP readme 生成尚未移植
+
+MP4 轨道级检查暂未内置；当前只检查文件签名与命名。需要 Codec Profile、色彩参数、精确帧率、音画同步、图像内容或假无损判定时，仍应配合 MPNG 和人工检查。完整对照见 [`docs/original-functionality.md`](docs/original-functionality.md)。
+
+## 开发与测试
 
 ```powershell
-ati-cli fix-cue "D:\release\Disc.cue"
-ati-cli fix-cue --encoding shift_jis "D:\release\Disc.cue"
-ati-cli fix-cue --encoding shift_jis --apply "D:\release\Disc.cue"
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
 ```
 
-默认只预览；`--apply` 才保存 UTF-8 BOM 文本并创建不覆盖的 `.bak` 备份。旧编码需用 `--encoding` 指定。仅修复同目录、同主文件名且唯一匹配的音频引用；歧义、目录穿越和链接会被拒绝。桌面“修复 CUE…”提供预览确认，旧编码使用 CLI。
+`tests/parity.rs` 覆盖与旧版行为对齐的端到端回归；其余单元测试位于各模块内。发布构建使用 LTO 与符号剥离。
 
-桌面“重复文件”与“对比种子…”为不同入口。完整移植状态及剩余缺口见 [旧版功能对照](docs/original-functionality.md)。
+## 项目结构
+
+```text
+src/
+  main.rs / gui.rs     Windows 桌面入口与 Win32 UI
+  cli.rs               ati-cli 入口
+  inspect.rs           检查调度、规则应用、进度与取消
+  torrent.rs / bencode.rs
+  media.rs             Matroska 轨道与章节
+  ass.rs / font.rs     字幕与字体包
+  eac_log.rs / xld_log.rs
+  cue_repair.rs
+  config.rs            规则配置
+  layout.rs / model.rs / parity.rs / util.rs
+tests/parity.rs
+docs/
+examples/
+ati-rules.toml
+```
+
+## 许可证
+
+本项目沿用上游的 **GPL-3.0-only** 许可证，见 [`LICENSE`](LICENSE)。原项目：[vcb-s/auto-torrent-inspection](https://github.com/vcb-s/auto-torrent-inspection)。
