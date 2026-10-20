@@ -105,7 +105,7 @@ fn custom_sha256(data: &[u8]) -> [u32; 8] {
         0xEAEC_16C6,
         0xEB19_AF15,
     ];
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         compress256(&mut state, &[GenericArray::clone_from_slice(block)]);
     }
     state
@@ -131,9 +131,9 @@ fn scramble(data: &[u8]) -> Vec<u8> {
     let mut x = 0x6479_B873u32;
     let mut y = 0x4885_3AFCu32;
     let mut output = Vec::with_capacity(data.len().next_multiple_of(8));
-    for block in input.chunks_exact(8) {
-        x ^= u32::from_be_bytes(block[..4].try_into().unwrap());
-        y ^= u32::from_be_bytes(block[4..].try_into().unwrap());
+    for block in input.as_chunks::<8>().0 {
+        x ^= u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
+        y ^= u32::from_be_bytes([block[4], block[5], block[6], block[7]]);
         for _ in 0..4 {
             for i in 0..2 {
                 y ^= x;

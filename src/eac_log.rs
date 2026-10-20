@@ -80,7 +80,7 @@ struct Rijndael256 {
 impl Rijndael256 {
     fn new(key: [u8; 32]) -> Self {
         let mut words = [[0u8; 4]; (ROUNDS + 1) * 8];
-        for (word, chunk) in words.iter_mut().take(8).zip(key.chunks_exact(4)) {
+        for (word, chunk) in words.iter_mut().take(8).zip(key.as_chunks::<4>().0) {
             word.copy_from_slice(chunk);
         }
         let mut rcon = 1u8;
@@ -143,8 +143,8 @@ fn shift_rows(state: &mut [u8; BLOCK_SIZE]) {
 }
 
 fn mix_columns(state: &mut [u8; BLOCK_SIZE]) {
-    for column in state.chunks_exact_mut(4) {
-        let [a, b, c, d] = [column[0], column[1], column[2], column[3]];
+    for column in state.as_chunks_mut::<4>().0 {
+        let [a, b, c, d] = *column;
         column[0] = gmul(a, 2) ^ gmul(b, 3) ^ c ^ d;
         column[1] = a ^ gmul(b, 2) ^ gmul(c, 3) ^ d;
         column[2] = a ^ b ^ gmul(c, 2) ^ gmul(d, 3);

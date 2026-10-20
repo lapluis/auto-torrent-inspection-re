@@ -61,16 +61,20 @@ pub fn decode_text(bytes: &[u8], declared: Option<&str>) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return String::from_utf16_lossy(
             &bytes[2..]
-                .chunks_exact(2)
-                .map(|x| u16::from_le_bytes([x[0], x[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|chunk| u16::from_le_bytes(*chunk))
                 .collect::<Vec<_>>(),
         );
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
         return String::from_utf16_lossy(
             &bytes[2..]
-                .chunks_exact(2)
-                .map(|x| u16::from_be_bytes([x[0], x[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|chunk| u16::from_be_bytes(*chunk))
                 .collect::<Vec<_>>(),
         );
     }
