@@ -5,6 +5,8 @@ use crate::{
     util::human_size,
 };
 use native_windows_gui as nwg;
+mod file_actions;
+mod search_window;
 use std::{
     cell::RefCell,
     path::PathBuf,
@@ -74,6 +76,7 @@ struct AppState {
     current_path: Option<PathBuf>,
     report: Option<Report>,
     row_colors: Vec<(u32, u32)>,
+    row_paths: Vec<String>,
     scanning: bool,
 }
 
@@ -98,6 +101,10 @@ struct AtiApp {
     torrent_diff: nwg::Button,
     show_all: nwg::CheckBox,
     fix_cue: nwg::Button,
+    open_file: nwg::Button,
+    locate_file: nwg::Button,
+    file_details: nwg::Button,
+    inspection_log: nwg::Button,
     current_path: nwg::TextInput,
     results: nwg::ListView,
     status: nwg::StatusBar,
@@ -106,13 +113,17 @@ struct AtiApp {
     scan: RefCell<Option<Arc<ScanShared>>>,
     event_handler: RefCell<Option<nwg::EventHandler>>,
     draw_handler: RefCell<Option<nwg::RawEventHandler>>,
+    structure_window: RefCell<Option<Rc<search_window::SearchWindow>>>,
+    diff_window: RefCell<Option<Rc<search_window::SearchWindow>>>,
+    details_window: RefCell<Option<Rc<search_window::SearchWindow>>>,
+    log_window: RefCell<Option<Rc<search_window::SearchWindow>>>,
 }
 
 impl AtiApp {
     fn build(initial_path: Option<PathBuf>) -> Result<Rc<Self>, nwg::NwgError> {
         let mut window = nwg::Window::default();
         nwg::Window::builder()
-            .size((760, 540))
+            .size((900, 680))
             .center(true)
             .title("Auto Torrent Inspection")
             .accept_files(true)
@@ -128,6 +139,10 @@ impl AtiApp {
         let mut torrent_diff = nwg::Button::default();
         let mut show_all = nwg::CheckBox::default();
         let mut fix_cue = nwg::Button::default();
+        let mut open_file = nwg::Button::default();
+        let mut locate_file = nwg::Button::default();
+        let mut file_details = nwg::Button::default();
+        let mut inspection_log = nwg::Button::default();
         let mut current_path = nwg::TextInput::default();
         let mut results = nwg::ListView::default();
         let mut status = nwg::StatusBar::default();
@@ -149,6 +164,10 @@ impl AtiApp {
         build_button(&mut compare, &window, "重复文件", 204)?;
         build_button(&mut tree, &window, "查看结构", 242)?;
         build_button(&mut torrent_diff, &window, "对比种子…", 280)?;
+        build_button(&mut open_file, &window, "打开文件", 318)?;
+        build_button(&mut locate_file, &window, "定位文件", 356)?;
+        build_button(&mut file_details, &window, "编码 / 内容", 394)?;
+        build_button(&mut inspection_log, &window, "检查日志", 432)?;
         torrent_diff.set_visible(false);
         compare.set_visible(false);
         tree.set_visible(false);
@@ -232,6 +251,10 @@ impl AtiApp {
             torrent_diff,
             show_all,
             fix_cue,
+            open_file,
+            locate_file,
+            file_details,
+            inspection_log,
             current_path,
             results,
             status,
@@ -243,6 +266,10 @@ impl AtiApp {
             scan: RefCell::new(None),
             event_handler: RefCell::new(None),
             draw_handler: RefCell::new(None),
+            structure_window: RefCell::new(None),
+            diff_window: RefCell::new(None),
+            details_window: RefCell::new(None),
+            log_window: RefCell::new(None),
         });
         app.bind_events()?;
         app.layout();
@@ -295,6 +322,24 @@ impl AtiApp {
                         app.compare_torrent()
                     }
                     nwg::Event::OnButtonClick if handle == app.fix_cue.handle => app.repair_cue(),
+                    nwg::Event::OnButtonClick if handle == app.open_file.handle => {
+                        app.open_selected(false)
+                    }
+                    nwg::Event::OnButtonClick if handle == app.locate_file.handle => {
+                        app.open_selected(true)
+                    }
+                    nwg::Event::OnButtonClick if handle == app.file_details.handle => {
+                        app.show_file_details()
+                    }
+                    nwg::Event::OnButtonClick if handle == app.inspection_log.handle => {
+                        app.show_inspection_log()
+                    }
+                    nwg::Event::OnListViewDoubleClick if handle == app.results.handle => {
+                        app.open_selected(false)
+                    }
+                    nwg::Event::OnListViewItemChanged if handle == app.results.handle => {
+                        app.sync_file_actions()
+                    }
                     nwg::Event::OnButtonClick if handle == app.show_all.handle => app.update_rows(),
                     nwg::Event::OnComboxBoxSelection if handle == app.category.handle => {
                         app.update_rows()
@@ -357,7 +402,7 @@ impl AtiApp {
         self.align_content_right_edges();
         self.fit_result_columns();
 
-        let bottom = (height - STATUS_HEIGHT - 68).max(322);
+        let bottom = (height - STATUS_HEIGHT - 68).max(478);
         self.show_all.set_position(MARGIN, bottom);
         self.fix_cue.set_position(MARGIN, bottom + 28);
     }
@@ -436,7 +481,9 @@ impl AtiApp {
         self.torrent_diff
             .set_enabled(!scanning && loaded && torrent);
         self.compare.set_visible(duplicates);
-        self.tree.set_visible(torrent);
+        self.tree.set_visible(loaded);
+        self.inspection_log.set_enabled(!scanning && loaded);
+        self.sync_file_actions();
         self.torrent_diff.set_visible(torrent);
     }
 
@@ -649,16 +696,25 @@ impl AtiApp {
         drop(state);
 
         self.results.set_redraw(false);
+        self.state.borrow_mut().row_paths.clear();
         self.results.clear();
         let mut colors = Vec::with_capacity(rows.len());
+        let mut paths = Vec::with_capacity(rows.len());
         for (path, name, result, size, (background, foreground)) in rows {
             self.results.insert_items_row(
                 None,
                 &[path.as_str(), name.as_str(), result.as_str(), size.as_str()],
             );
+            paths.push(if path.is_empty() || path == "." {
+                name.clone()
+            } else {
+                format!("{path}/{name}")
+            });
             colors.push((background, foreground));
         }
         self.state.borrow_mut().row_colors = colors;
+        self.state.borrow_mut().row_paths = paths;
+        self.sync_file_actions();
         // A vertical scrollbar can change the ListView client width after rows are inserted.
         self.fit_result_columns();
         self.results.set_redraw(true);
@@ -760,24 +816,172 @@ impl AtiApp {
         nwg::modal_info_message(&self.window, "重复文件检查", &summary);
     }
 
+    fn selected_file(&self) -> Option<(PathBuf, FileEntry)> {
+        let state = self.state.borrow();
+        if state.scanning {
+            return None;
+        }
+        let report = state.report.as_ref()?;
+        if report.kind != "directory" {
+            return None;
+        }
+        let relative = state.row_paths.get(self.results.selected_item()?)?;
+        let file = report
+            .files
+            .iter()
+            .find(|file| &file.path == relative)?
+            .clone();
+        Some((PathBuf::from(&report.input), file))
+    }
+
+    fn sync_file_actions(&self) {
+        let selected = self.selected_file().is_some();
+        self.open_file.set_enabled(selected);
+        self.locate_file.set_enabled(selected);
+        self.file_details.set_enabled(selected);
+    }
+
+    fn open_selected(&self, locate: bool) {
+        let Some((root, file)) = self.selected_file() else {
+            return;
+        };
+        let result = file_actions::resolve(&root, &file.path)
+            .and_then(|path| file_actions::launch(&path, locate));
+        if let Err(error) = result {
+            nwg::modal_error_message(&self.window, "文件操作失败", &error);
+        }
+    }
+
+    fn show_file_details(&self) {
+        use std::io::Read;
+        let Some((root, file)) = self.selected_file() else {
+            return;
+        };
+        let mut rows = vec![
+            format!("文件：{}", file.path),
+            format!("大小：{} 字节", file.size),
+        ];
+        rows.extend(file.details.clone());
+        if let Some(report) = &self.state.borrow().report {
+            rows.extend(
+                report
+                    .issues
+                    .iter()
+                    .filter(|issue| issue.path == file.path)
+                    .map(|issue| {
+                        format!(
+                            "[{}] {}：{}",
+                            issue.severity.as_str(),
+                            issue.code,
+                            issue.message
+                        )
+                    }),
+            );
+        }
+        let extension = std::path::Path::new(&file.path)
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if matches!(extension.as_str(), "cue" | "ass" | "log") {
+            let result = file_actions::resolve(&root, &file.path).and_then(|path| {
+                let source = std::fs::File::open(path).map_err(|error| error.to_string())?;
+                let mut bytes = Vec::new();
+                source
+                    .take(16 * 1024 * 1024 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|error| error.to_string())?;
+                if bytes.len() > 16 * 1024 * 1024 {
+                    return Err("文件超过 16 MiB 的内置预览限制，请使用“打开文件”查看全文".into());
+                }
+                Ok(bytes)
+            });
+            match result {
+                Ok(bytes) => {
+                    rows.push(format!(
+                        "当前磁盘内容：{}",
+                        crate::util::text_encoding_info(&bytes)
+                    ));
+                    rows.push("以下正文来自当前磁盘文件；上方检查结果来自上次扫描。".into());
+                    rows.extend(
+                        crate::util::decode_text(&bytes, None)
+                            .lines()
+                            .enumerate()
+                            .map(|(index, line)| format!("{:06} | {line}", index + 1)),
+                    );
+                }
+                Err(error) => rows.push(format!("无法预览：{error}")),
+            }
+        } else {
+            rows.push("此文件类型不提供文本编码及正文预览。".into());
+        }
+        self.open_search_window(
+            &format!("编码 / 内容 — {}", file.path),
+            rows,
+            &self.details_window,
+        );
+    }
+
+    fn show_inspection_log(&self) {
+        let state = self.state.borrow();
+        let Some(report) = &state.report else { return };
+        let mut rows = vec![
+            format!("输入：{}", report.input),
+            format!(
+                "{} 个文件 · {} 个错误 · {} 个警告",
+                report.files.len(),
+                report.error_count(),
+                report.warning_count()
+            ),
+        ];
+        rows.extend(report.issues.iter().map(|issue| {
+            format!(
+                "[{}] [{}] {}：{}",
+                issue.severity.as_str(),
+                issue.code,
+                issue.path,
+                issue.message
+            )
+        }));
+        for file in &report.files {
+            rows.extend(
+                file.details
+                    .iter()
+                    .map(|detail| format!("[文件信息] {}：{detail}", file.path)),
+            );
+        }
+        if let Some(meta) = &report.torrent {
+            rows.push(format!(
+                "种子声明编码：{}；路径 UTF-8：{}",
+                meta.encoding, meta.names_utf8
+            ));
+        }
+        self.open_search_window("检查日志（上次完成的扫描）", rows, &self.log_window);
+    }
+
     fn show_tree(&self) {
         let state = self.state.borrow();
         let Some(report) = &state.report else { return };
-        let mut body = report
+        let rows = report
             .files
             .iter()
             .map(|file| format!("{}  ({})", file.path, human_size(file.size)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if body.len() > 30_000 {
-            let mut end = 30_000;
-            while !body.is_char_boundary(end) {
-                end -= 1;
+            .collect::<Vec<_>>();
+        self.open_search_window("文件结构", rows, &self.structure_window);
+    }
+
+    fn open_search_window(
+        &self,
+        title: &str,
+        rows: Vec<String>,
+        slot: &RefCell<Option<Rc<search_window::SearchWindow>>>,
+    ) {
+        match search_window::SearchWindow::build(title, rows) {
+            Ok(window) => *slot.borrow_mut() = Some(window),
+            Err(error) => {
+                nwg::modal_error_message(&self.window, "无法打开窗口", &error.to_string());
             }
-            body.truncate(end);
-            body.push_str("\n…");
         }
-        nwg::modal_info_message(&self.window, "种子结构", &body);
     }
 
     fn compare_torrent(&self) {
@@ -795,8 +999,14 @@ impl AtiApp {
             && let Ok(other) = dialog.get_selected_item()
         {
             match crate::compare_torrents(&path, &PathBuf::from(other)) {
-                Ok(diff) => nwg::modal_info_message(&self.window, "种子差异", &diff),
-                Err(error) => nwg::modal_error_message(&self.window, "对比失败", &error),
+                Ok(diff) => self.open_search_window(
+                    "种子差异（− 当前种子独有，+ 所选种子独有）",
+                    diff.lines().map(str::to_owned).collect(),
+                    &self.diff_window,
+                ),
+                Err(error) => {
+                    nwg::modal_error_message(&self.window, "对比失败", &error);
+                }
             };
         }
     }

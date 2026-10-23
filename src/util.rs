@@ -97,9 +97,49 @@ pub fn decode_text(bytes: &[u8], declared: Option<&str>) -> String {
     encoding.decode(bytes).0.into_owned()
 }
 
+/// Describe evidence and the decoder's fallback, without inventing detection confidence.
+pub fn text_encoding_info(bytes: &[u8]) -> String {
+    let (name, body, encoding) = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        ("UTF-8（有 BOM）", &bytes[3..], encoding_rs::UTF_8)
+    } else if bytes.starts_with(&[0xff, 0xfe]) {
+        ("UTF-16 LE（有 BOM）", &bytes[2..], encoding_rs::UTF_16LE)
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        ("UTF-16 BE（有 BOM）", &bytes[2..], encoding_rs::UTF_16BE)
+    } else if std::str::from_utf8(bytes).is_ok() {
+        ("UTF-8 兼容（无 BOM）", bytes, encoding_rs::UTF_8)
+    } else {
+        (
+            "未知旧编码（无 BOM，按 GBK 回退解码；非自动识别结论）",
+            bytes,
+            GBK,
+        )
+    };
+    let (_, errors) = encoding.decode_without_bom_handling(body);
+    let text = decode_text(bytes, None);
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count() - crlf;
+    let cr = text.matches('\r').count() - crlf;
+    format!(
+        "编码：{name}；解码{}；换行 CRLF {crlf} / LF {lf} / CR {cr}",
+        if errors {
+            "存在无效字节，显示可能含替代字符"
+        } else {
+            "无替代错误"
+        }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn encoding_evidence_and_line_endings() {
+        assert!(text_encoding_info(b"\xef\xbb\xbfa\r\nb\nc\r").contains("CRLF 1 / LF 1 / CR 1"));
+        assert!(text_encoding_info(b"\xef\xbb\xbf\xff").contains("无效字节"));
+        assert!(text_encoding_info(&[0xff, 0xfe, 65]).contains("无效字节"));
+        assert!(text_encoding_info(&[0xd6, 0xd0]).contains("非自动识别结论"));
+        assert!(text_encoding_info(b"ASCII").contains("UTF-8 兼容"));
+    }
     #[test]
     fn sha1_vector() {
         assert_eq!(

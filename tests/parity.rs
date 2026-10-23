@@ -27,6 +27,41 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn text_encoding_details_reach_report_and_json() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("legacy.cue"), [0xd6, 0xd0]).unwrap();
+    fs::write(fixture.0.join("test.log"), b"\xff\xfeA\0\r\0\n\0").unwrap();
+    fs::write(fixture.0.join("test.ass"), b"\xef\xbb\xbf[Script Info]\r\n").unwrap();
+    let report = ati::inspect_path(&fixture.0, true).unwrap();
+    for file in &report.files {
+        assert!(
+            file.details
+                .iter()
+                .any(|detail| detail.starts_with("编码：")),
+            "{}",
+            file.path
+        );
+    }
+    assert!(
+        report
+            .files
+            .iter()
+            .find(|file| file.path == "legacy.cue")
+            .unwrap()
+            .details
+            .iter()
+            .any(|detail| detail.contains("非自动识别结论"))
+    );
+    assert!(report.to_json().contains("UTF-16 LE"));
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "cue-encoding")
+    );
+}
 #[test]
 fn cue_preview_apply_backup_and_repeat() {
     let f = Fixture::new();

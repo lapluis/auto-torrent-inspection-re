@@ -559,6 +559,9 @@ fn deep_file_checks(
         "png" | "jpg" | "jpeg" | "webp" => check_image(p, entry, issues, rel, rules),
         "log" => check_log(p, rel, entry, issues),
         "ass" => {
+            if let Ok(bytes) = fs::read(p) {
+                entry.details.push(crate::util::text_encoding_info(&bytes));
+            }
             if let Err(err) = ass::inspect(p, rel, ass_summary, issues) {
                 issues.push(Issue::new(Severity::Warning, "ass-read", rel, err))
             }
@@ -629,7 +632,19 @@ fn check_font_package(path: &Path, rel: &str, summary: &mut AssSummary, issues: 
     }
 }
 fn check_log(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
-    let Ok(bytes) = fs::read(p) else { return };
+    let bytes = match fs::read(p) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            issues.push(Issue::new(
+                Severity::Warning,
+                "log-read",
+                rel,
+                format!("读取失败：{error}"),
+            ));
+            return;
+        }
+    };
+    entry.details.push(crate::util::text_encoding_info(&bytes));
     let text = decode_text(&bytes, None);
     if xld_log::is_xld(&text) {
         check_xld_log(&text, rel, entry, issues);
@@ -692,7 +707,19 @@ fn check_xld_log(text: &str, rel: &str, entry: &mut FileEntry, issues: &mut Vec<
     }
 }
 fn check_cue(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
-    let Ok(bytes) = fs::read(p) else { return };
+    let bytes = match fs::read(p) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            issues.push(Issue::new(
+                Severity::Warning,
+                "cue-read",
+                rel,
+                format!("读取失败：{error}"),
+            ));
+            return;
+        }
+    };
+    entry.details.push(crate::util::text_encoding_info(&bytes));
     let has_bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
     let utf8 = std::str::from_utf8(if has_bom { &bytes[3..] } else { &bytes }).is_ok();
     if !utf8 {
