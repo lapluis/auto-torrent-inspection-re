@@ -109,11 +109,11 @@ impl Rijndael256 {
 
     fn encrypt(&self, mut state: [u8; BLOCK_SIZE]) -> [u8; BLOCK_SIZE] {
         add_round_key(&mut state, &self.round_keys[0]);
-        for round in 1..ROUNDS {
+        for round_key in &self.round_keys[1..ROUNDS] {
             sub_bytes(&mut state);
             shift_rows(&mut state);
             mix_columns(&mut state);
-            add_round_key(&mut state, &self.round_keys[round]);
+            add_round_key(&mut state, round_key);
         }
         sub_bytes(&mut state);
         shift_rows(&mut state);
