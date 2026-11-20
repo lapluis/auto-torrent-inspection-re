@@ -990,7 +990,7 @@ impl AtiApp {
         };
         let mut dialog = nwg::FileDialog::default();
         if nwg::FileDialog::builder()
-            .title("选择要对比的种子")
+            .title("选择新种子（当前打开的是旧种子）")
             .action(nwg::FileDialogAction::Open)
             .filters("Torrent 文件(*.torrent)")
             .build(&mut dialog)
@@ -998,12 +998,12 @@ impl AtiApp {
             && dialog.run(Some(&self.window))
             && let Ok(other) = dialog.get_selected_item()
         {
-            match crate::compare_torrents(&path, &PathBuf::from(other)) {
-                Ok(diff) => self.open_search_window(
-                    "种子差异（− 当前种子独有，+ 所选种子独有）",
-                    diff.lines().map(str::to_owned).collect(),
-                    &self.diff_window,
-                ),
+            let new = PathBuf::from(other);
+            let title = format!("种子差异 · 旧 {} → 新 {}", path.display(), new.display());
+            match crate::torrent_diff::compare(&path, &new).and_then(|diff| {
+                search_window::SearchWindow::build_diff(&title, diff).map_err(|e| e.to_string())
+            }) {
+                Ok(window) => *self.diff_window.borrow_mut() = Some(window),
                 Err(error) => {
                     nwg::modal_error_message(&self.window, "对比失败", &error);
                 }

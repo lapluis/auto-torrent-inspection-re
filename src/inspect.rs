@@ -4,7 +4,7 @@ use crate::{
     eac_log, font,
     model::{AssSummary, AudioInfo, DuplicateGroup, FileEntry, Issue, Report, Severity},
     torrent,
-    util::{crc32_file_with_cancel, decode_text, human_size},
+    util::{crc32_file_with_cancel, decode_text},
     xld_log,
 };
 use regex::Regex;
@@ -1214,27 +1214,20 @@ fn duplicates_by_size(
     Ok(())
 }
 
-pub fn compare_torrents(a: &Path, b: &Path) -> Result<String, String> {
-    let ta = torrent::load(a)?;
-    let tb = torrent::load(b)?;
-    let sa = ta
-        .files
-        .iter()
-        .map(|f| (f.path.clone(), f.size))
-        .collect::<BTreeSet<_>>();
-    let sb = tb
-        .files
-        .iter()
-        .map(|f| (f.path.clone(), f.size))
-        .collect::<BTreeSet<_>>();
-    let mut out = String::new();
-    out.push_str(&format!("仅在 {}:\n", a.display()));
-    for (p, s) in sa.difference(&sb) {
-        out.push_str(&format!("- {p} ({})\n", human_size(*s)));
+pub fn compare_torrents(old: &Path, new: &Path) -> Result<String, String> {
+    use std::fmt::Write;
+    let diff = crate::torrent_diff::compare(old, new)?;
+    let mut out = format!(
+        "旧种子 {} → 新种子 {}\n{}\n",
+        old.display(),
+        new.display(),
+        diff.summary()
+    );
+    if diff.rows.is_empty() {
+        out.push_str("两个种子没有差异\n");
     }
-    out.push_str(&format!("仅在 {}:\n", b.display()));
-    for (p, s) in sb.difference(&sa) {
-        out.push_str(&format!("+ {p} ({})\n", human_size(*s)));
+    for row in diff.rows {
+        writeln!(out, "{}", row.text()).unwrap();
     }
     Ok(out)
 }

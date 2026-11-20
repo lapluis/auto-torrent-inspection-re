@@ -12,6 +12,7 @@ pub mod media;
 pub mod model;
 pub mod parity;
 pub mod torrent;
+mod torrent_diff;
 pub mod util;
 pub mod xld_log;
 

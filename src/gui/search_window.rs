@@ -1,4 +1,5 @@
 //! Search the entire snapshot while bounding the number of native list items.
+use crate::torrent_diff::{Kind, TorrentDiff};
 use native_windows_gui as nwg;
 use std::{cell::RefCell, rc::Rc};
 
@@ -7,6 +8,7 @@ const PAGE_SIZE: usize = 500;
 struct SearchRows {
     rows: Vec<String>,
     folded: Vec<String>,
+    kinds: Vec<Kind>,
     matches: Vec<usize>,
     page: usize,
 }
@@ -14,6 +16,7 @@ struct SearchRows {
 impl SearchRows {
     fn new(rows: Vec<String>) -> Self {
         Self {
+            kinds: Vec::new(),
             folded: rows.iter().map(|row| row.to_lowercase()).collect(),
             matches: (0..rows.len()).collect(),
             rows,
@@ -21,13 +24,16 @@ impl SearchRows {
         }
     }
 
-    fn search(&mut self, query: &str) {
+    fn search(&mut self, query: &str, kind: Option<Kind>) {
         let query = query.trim().to_lowercase();
         self.matches = self
             .folded
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| row.contains(&query).then_some(index))
+            .filter_map(|(index, row)| {
+                (row.contains(&query) && kind.is_none_or(|k| self.kinds.get(index) == Some(&k)))
+                    .then_some(index)
+            })
             .collect();
         self.page = 0;
     }
@@ -45,6 +51,7 @@ impl SearchRows {
 pub(super) struct SearchWindow {
     window: nwg::Window,
     hint: nwg::Label,
+    filter: Option<nwg::ComboBox<String>>,
     search: nwg::TextInput,
     clear: nwg::Button,
     list: nwg::ListView,
@@ -58,15 +65,49 @@ pub(super) struct SearchWindow {
 
 impl SearchWindow {
     pub(super) fn build(title: &str, rows: Vec<String>) -> Result<Rc<Self>, nwg::NwgError> {
+        Self::build_window(title, SearchRows::new(rows), None)
+    }
+
+    pub(super) fn build_diff(title: &str, diff: TorrentDiff) -> Result<Rc<Self>, nwg::NwgError> {
+        let summary = diff.summary();
+        let mut rows = SearchRows::new(diff.rows.iter().map(|row| row.text()).collect());
+        rows.kinds = diff.rows.iter().map(|row| row.kind()).collect();
+        Self::build_window(title, rows, Some(summary))
+    }
+
+    fn build_window(
+        title: &str,
+        rows: SearchRows,
+        summary: Option<String>,
+    ) -> Result<Rc<Self>, nwg::NwgError> {
         let mut window = nwg::Window::default();
         nwg::Window::builder()
             .title(title)
             .size((920, 640))
             .center(true)
             .build(&mut window)?;
+        let filter = if summary.is_some() {
+            let mut filter = nwg::ComboBox::default();
+            let labels = std::iter::once("全部差异")
+                .chain(Kind::ALL.map(Kind::label))
+                .map(str::to_owned)
+                .collect();
+            nwg::ComboBox::builder()
+                .parent(&window)
+                .collection(labels)
+                .selected_index(Some(0))
+                .build(&mut filter)?;
+            Some(filter)
+        } else {
+            None
+        };
         let mut hint = nwg::Label::default();
         nwg::Label::builder()
-            .text("搜索全部条目（忽略大小写）；选中行可在底部复制完整内容")
+            .text(
+                summary
+                    .as_deref()
+                    .unwrap_or("搜索全部条目（忽略大小写）；选中行可在底部复制完整内容"),
+            )
             .parent(&window)
             .build(&mut hint)?;
         let mut search = nwg::TextInput::default();
@@ -117,6 +158,7 @@ impl SearchWindow {
         let app = Rc::new(Self {
             window,
             hint,
+            filter,
             search,
             clear,
             list,
@@ -124,7 +166,7 @@ impl SearchWindow {
             previous,
             next,
             count,
-            rows: RefCell::new(SearchRows::new(rows)),
+            rows: RefCell::new(rows),
             handler: RefCell::new(None),
         });
         let weak = Rc::downgrade(&app);
@@ -136,8 +178,12 @@ impl SearchWindow {
                 }
                 nwg::Event::OnResize if handle == app.window.handle => app.layout(),
                 nwg::Event::OnTextInput if handle == app.search.handle => {
-                    app.rows.borrow_mut().search(&app.search.text());
-                    app.refresh();
+                    app.apply_filter();
+                }
+                nwg::Event::OnComboxBoxSelection
+                    if app.filter.as_ref().is_some_and(|f| handle == f.handle) =>
+                {
+                    app.apply_filter()
                 }
                 nwg::Event::OnButtonClick if handle == app.clear.handle => app.search.set_text(""),
                 nwg::Event::OnButtonClick if handle == app.previous.handle => {
@@ -170,14 +216,33 @@ impl SearchWindow {
         Ok(app)
     }
 
+    fn apply_filter(&self) {
+        let kind = self
+            .filter
+            .as_ref()
+            .and_then(|f| f.selection())
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| Kind::ALL.get(i))
+            .copied();
+        self.rows.borrow_mut().search(&self.search.text(), kind);
+        self.refresh();
+    }
+
     fn layout(&self) {
         let (width, height) = self.window.size();
         let width = width.max(300);
         let height = height.max(220);
         self.hint.set_position(12, 10);
         self.hint.set_size(width - 24, 24);
-        self.search.set_position(12, 36);
-        self.search.set_size(width - 124, 28);
+        let offset = if let Some(filter) = &self.filter {
+            filter.set_position(12, 36);
+            filter.set_size(112, 150);
+            122
+        } else {
+            0
+        };
+        self.search.set_position(12 + offset as i32, 36);
+        self.search.set_size(width - 124 - offset, 28);
         self.clear.set_position(width as i32 - 102, 36);
         self.clear.set_size(90, 28);
         self.list.set_position(12, 74);
@@ -204,13 +269,20 @@ impl SearchWindow {
         self.detail.set_text("");
         self.previous.set_enabled(rows.page > 0);
         self.next.set_enabled(rows.page + 1 < rows.pages());
-        self.count.set_text(&format!(
-            "匹配 {} / 共 {} 条 · 第 {} / {} 页",
-            rows.matches.len(),
-            rows.rows.len(),
-            rows.page + 1,
-            rows.pages()
-        ));
+        let count = if self.filter.is_some() && rows.rows.is_empty() {
+            "两个种子没有差异".to_owned()
+        } else if self.filter.is_some() && rows.matches.is_empty() {
+            "当前筛选无匹配".to_owned()
+        } else {
+            format!(
+                "匹配 {} / 共 {} 条 · 第 {} / {} 页",
+                rows.matches.len(),
+                rows.rows.len(),
+                rows.page + 1,
+                rows.pages()
+            )
+        };
+        self.count.set_text(&count);
         self.list.set_redraw(true);
         self.list.invalidate();
     }
@@ -238,13 +310,13 @@ mod tests {
         assert_eq!(rows.pages(), 21);
         rows.page = 20;
         assert_eq!(rows.visible(), &[10_000]);
-        rows.search("目录/VIDEO-10000");
+        rows.search("目录/VIDEO-10000", None);
         assert_eq!(rows.page, 0);
         assert_eq!(rows.visible(), &[10_000]);
-        rows.search("不存在");
+        rows.search("不存在", None);
         assert!(rows.visible().is_empty());
         assert_eq!(rows.pages(), 1);
-        rows.search("");
+        rows.search("", None);
         assert_eq!(rows.matches.len(), 10_001);
     }
 }

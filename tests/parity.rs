@@ -247,3 +247,46 @@ fn cli_repair_defaults_to_preview() {
     assert!(run(&[]).status.success());
     assert_eq!(run(&["--invalid"]).status.code(), Some(2));
 }
+
+#[test]
+fn torrent_diff_counts_paths_once_in_both_directions() {
+    let fixture = Fixture::new();
+    let write_torrent = |name: &str, files: &[(&str, u64)]| {
+        let path = fixture.0.join(name);
+        let mut data = String::from("d4:infod5:filesl");
+        for &(file, size) in files {
+            data.push_str(&format!("d6:lengthi{size}e4:pathl{}:{file}ee", file.len()));
+        }
+        data.push_str("e4:name4:demoee");
+        fs::write(&path, data).unwrap();
+        path
+    };
+    let old = write_torrent(
+        "旧.torrent",
+        &[("old", 1), ("改 大小", 1048576), ("same", 2)],
+    );
+    let new = write_torrent(
+        "新.torrent",
+        &[("z", 1), ("same", 2), ("改 大小", 1048577), ("a", 1)],
+    );
+    let forward = ati::compare_torrents(&old, &new).unwrap();
+    assert!(forward.contains("新增 2 · 移除 1 · 大小变化 1 · 一致 1"));
+    assert_eq!(
+        forward.lines().skip(2).collect::<Vec<_>>(),
+        [
+            "[新增] a  (1 B)",
+            "[新增] z  (1 B)",
+            "[移除] old  (1 B)",
+            "[大小变化] 改 大小  (1048576 B → 1048577 B)"
+        ]
+    );
+    let reverse = ati::compare_torrents(&new, &old).unwrap();
+    assert!(reverse.contains("新增 1 · 移除 2 · 大小变化 1 · 一致 1"));
+    assert!(reverse.ends_with("[大小变化] 改 大小  (1048577 B → 1048576 B)\n"));
+    let same = ati::compare_torrents(&old, &old).unwrap();
+    assert!(same.contains("一致 3"));
+    assert_eq!(
+        same.lines().skip(2).collect::<Vec<_>>(),
+        ["两个种子没有差异"]
+    );
+}
