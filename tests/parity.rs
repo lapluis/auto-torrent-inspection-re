@@ -52,7 +52,7 @@ fn text_encoding_details_reach_report_and_json() {
             .unwrap()
             .details
             .iter()
-            .any(|detail| detail.contains("非自动识别结论"))
+            .any(|detail| detail.contains("置信度 低"))
     );
     assert!(report.to_json().contains("UTF-16 LE"));
     assert!(

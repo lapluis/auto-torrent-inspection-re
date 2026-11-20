@@ -62,8 +62,20 @@ fn decode(bytes: &[u8], label: Option<&str>) -> Result<(String, Enc), String> {
             }
         }
         None => {
-            let s = std::str::from_utf8(bytes)
-                .map_err(|_| "文件不是严格 UTF-8；如为旧编码请显式指定 --encoding".to_string())?;
+            let s = std::str::from_utf8(bytes).map_err(|_| {
+                let detected = crate::util::detect_text_encoding(bytes);
+                if detected.confidence != crate::util::EncodingConfidence::Low {
+                    format!(
+                        "文件不是严格 UTF-8（推测可能为 {}，置信度 {} {}%）；如确认请显式指定 --encoding {}",
+                        detected.display_name,
+                        detected.confidence.label(),
+                        detected.score,
+                        detected.label
+                    )
+                } else {
+                    "文件不是严格 UTF-8；如为旧编码请显式指定 --encoding".to_string()
+                }
+            })?;
             Ok((s.to_string(), Enc::Utf8))
         }
     }
