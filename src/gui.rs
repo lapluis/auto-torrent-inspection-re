@@ -7,6 +7,7 @@ use crate::{
 use native_windows_gui as nwg;
 mod file_actions;
 mod search_window;
+mod tree_window;
 use std::{
     cell::RefCell,
     path::PathBuf,
@@ -113,7 +114,7 @@ struct AtiApp {
     scan: RefCell<Option<Arc<ScanShared>>>,
     event_handler: RefCell<Option<nwg::EventHandler>>,
     draw_handler: RefCell<Option<nwg::RawEventHandler>>,
-    structure_window: RefCell<Option<Rc<search_window::SearchWindow>>>,
+    structure_window: RefCell<Option<Rc<tree_window::TreeWindow>>>,
     diff_window: RefCell<Option<Rc<search_window::SearchWindow>>>,
     details_window: RefCell<Option<Rc<search_window::SearchWindow>>>,
     log_window: RefCell<Option<Rc<search_window::SearchWindow>>>,
@@ -962,12 +963,13 @@ impl AtiApp {
     fn show_tree(&self) {
         let state = self.state.borrow();
         let Some(report) = &state.report else { return };
-        let rows = report
-            .files
-            .iter()
-            .map(|file| format!("{}  ({})", file.path, human_size(file.size)))
-            .collect::<Vec<_>>();
-        self.open_search_window("文件结构", rows, &self.structure_window);
+        let title = format!("文件结构 — {}", report.input);
+        match tree_window::TreeWindow::build(&title, &report.files) {
+            Ok(window) => *self.structure_window.borrow_mut() = Some(window),
+            Err(error) => {
+                nwg::modal_error_message(&self.window, "无法打开窗口", &error.to_string());
+            }
+        }
     }
 
     fn open_search_window(
