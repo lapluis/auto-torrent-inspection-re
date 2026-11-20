@@ -3,6 +3,7 @@ pub mod bencode;
 pub mod config;
 pub mod cue_repair;
 pub mod eac_log;
+pub mod encoding;
 pub mod font;
 #[cfg(windows)]
 pub mod gui;

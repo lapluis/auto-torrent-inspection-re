@@ -162,14 +162,25 @@ cargo test --all-targets
 
 ```text
 src/
-  main.rs / gui.rs     Windows 桌面入口与 Win32 UI
+  main.rs              Windows 桌面入口
   cli.rs               ati-cli 入口
-  inspect.rs           检查调度、规则应用、进度与取消
-  torrent.rs / bencode.rs
+  gui.rs               主窗口与 Win32 事件调度
+  gui/
+    view_model.rs      列宽、分类、配色与文本格式化
+    file_actions.rs    本地文件安全解析与 Shell 打开/定位
+    search_window.rs   可搜索分页列表窗口（日志 / 详情 / 差异）
+    tree_window.rs     可展开目录树窗口（懒加载 / 路径过滤）
+  inspect.rs           检查调度、进度与取消控制
+  inspect/
+    audio.rs           CUE、FLAC 与 EAC/XLD 日志检查
+    checks.rs          制种、命名、目录、签名、字体与图片检查
+    duplicates.rs      重复文件预筛与 CRC32 校验
+  torrent.rs / bencode.rs / torrent_diff.rs
   media.rs             Matroska 轨道与章节
   ass.rs / font.rs     字幕与字体包
   eac_log.rs / xld_log.rs
-  cue_repair.rs
+  cue_repair.rs        CUE 预览与安全修复
+  encoding.rs          文本编码识别、置信度评估与解码
   config.rs            规则配置
   layout.rs / model.rs / parity.rs / util.rs
 tests/parity.rs
