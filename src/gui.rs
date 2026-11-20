@@ -78,6 +78,7 @@ struct AppState {
     report: Option<Report>,
     row_colors: Vec<(u32, u32)>,
     row_paths: Vec<String>,
+    row_results: Vec<String>,
     scanning: bool,
 }
 
@@ -108,6 +109,13 @@ struct AtiApp {
     inspection_log: nwg::Button,
     current_path: nwg::TextInput,
     results: nwg::ListView,
+    row_menu: nwg::Menu,
+    menu_open: nwg::MenuItem,
+    menu_locate: nwg::MenuItem,
+    menu_details: nwg::MenuItem,
+    _menu_sep: nwg::MenuSeparator,
+    menu_copy_path: nwg::MenuItem,
+    menu_copy_result: nwg::MenuItem,
     status: nwg::StatusBar,
     notice: nwg::Notice,
     state: RefCell<AppState>,
@@ -233,6 +241,41 @@ impl AtiApp {
         });
         results.set_headers_enabled(true);
 
+        let mut row_menu = nwg::Menu::default();
+        let mut menu_open = nwg::MenuItem::default();
+        let mut menu_locate = nwg::MenuItem::default();
+        let mut menu_details = nwg::MenuItem::default();
+        let mut menu_sep = nwg::MenuSeparator::default();
+        let mut menu_copy_path = nwg::MenuItem::default();
+        let mut menu_copy_result = nwg::MenuItem::default();
+        nwg::Menu::builder()
+            .popup(true)
+            .parent(&window)
+            .build(&mut row_menu)?;
+        nwg::MenuItem::builder()
+            .text("打开文件")
+            .parent(&row_menu)
+            .build(&mut menu_open)?;
+        nwg::MenuItem::builder()
+            .text("在资源管理器中定位")
+            .parent(&row_menu)
+            .build(&mut menu_locate)?;
+        nwg::MenuItem::builder()
+            .text("编码 / 内容")
+            .parent(&row_menu)
+            .build(&mut menu_details)?;
+        nwg::MenuSeparator::builder()
+            .parent(&row_menu)
+            .build(&mut menu_sep)?;
+        nwg::MenuItem::builder()
+            .text("复制路径")
+            .parent(&row_menu)
+            .build(&mut menu_copy_path)?;
+        nwg::MenuItem::builder()
+            .text("复制检查结果")
+            .parent(&row_menu)
+            .build(&mut menu_copy_result)?;
+
         nwg::StatusBar::builder()
             .text("等待载入文件或目录")
             .parent(&window)
@@ -258,6 +301,13 @@ impl AtiApp {
             inspection_log,
             current_path,
             results,
+            row_menu,
+            menu_open,
+            menu_locate,
+            menu_details,
+            _menu_sep: menu_sep,
+            menu_copy_path,
+            menu_copy_result,
             status,
             notice,
             state: RefCell::new(AppState {
@@ -338,8 +388,27 @@ impl AtiApp {
                     nwg::Event::OnListViewDoubleClick if handle == app.results.handle => {
                         app.open_selected(false)
                     }
+                    nwg::Event::OnListViewRightClick if handle == app.results.handle => {
+                        let (row_index, _) = data.on_list_view_item_index();
+                        app.show_row_context_menu(row_index);
+                    }
                     nwg::Event::OnListViewItemChanged if handle == app.results.handle => {
                         app.sync_file_actions()
+                    }
+                    nwg::Event::OnMenuItemSelected if handle == app.menu_open.handle => {
+                        app.open_selected(false)
+                    }
+                    nwg::Event::OnMenuItemSelected if handle == app.menu_locate.handle => {
+                        app.open_selected(true)
+                    }
+                    nwg::Event::OnMenuItemSelected if handle == app.menu_details.handle => {
+                        app.show_file_details()
+                    }
+                    nwg::Event::OnMenuItemSelected if handle == app.menu_copy_path.handle => {
+                        app.copy_selected_path()
+                    }
+                    nwg::Event::OnMenuItemSelected if handle == app.menu_copy_result.handle => {
+                        app.copy_selected_result()
                     }
                     nwg::Event::OnButtonClick if handle == app.show_all.handle => app.update_rows(),
                     nwg::Event::OnComboxBoxSelection if handle == app.category.handle => {
@@ -698,9 +767,11 @@ impl AtiApp {
 
         self.results.set_redraw(false);
         self.state.borrow_mut().row_paths.clear();
+        self.state.borrow_mut().row_results.clear();
         self.results.clear();
         let mut colors = Vec::with_capacity(rows.len());
         let mut paths = Vec::with_capacity(rows.len());
+        let mut row_results = Vec::with_capacity(rows.len());
         for (path, name, result, size, (background, foreground)) in rows {
             self.results.insert_items_row(
                 None,
@@ -711,10 +782,14 @@ impl AtiApp {
             } else {
                 format!("{path}/{name}")
             });
+            row_results.push(result);
             colors.push((background, foreground));
         }
-        self.state.borrow_mut().row_colors = colors;
-        self.state.borrow_mut().row_paths = paths;
+        let mut state = self.state.borrow_mut();
+        state.row_colors = colors;
+        state.row_paths = paths;
+        state.row_results = row_results;
+        drop(state);
         self.sync_file_actions();
         // A vertical scrollbar can change the ListView client width after rows are inserted.
         self.fit_result_columns();
@@ -840,6 +915,59 @@ impl AtiApp {
         self.open_file.set_enabled(selected);
         self.locate_file.set_enabled(selected);
         self.file_details.set_enabled(selected);
+    }
+
+    fn show_row_context_menu(&self, row_index: usize) {
+        let selected = self.results.selected_item().or_else(|| {
+            let state = self.state.borrow();
+            (row_index < state.row_paths.len()).then_some(row_index)
+        });
+        let Some(index) = selected else {
+            return;
+        };
+        if self.results.selected_item() != Some(index) {
+            self.results.select_item(index, true);
+        }
+        let has_local_file = self.selected_file().is_some();
+        let state = self.state.borrow();
+        let has_path = state.row_paths.get(index).is_some_and(|p| !p.is_empty());
+        let has_result = state.row_results.get(index).is_some_and(|r| !r.is_empty());
+        drop(state);
+        self.menu_open.set_enabled(has_local_file);
+        self.menu_locate.set_enabled(has_local_file);
+        self.menu_details.set_enabled(has_local_file);
+        self.menu_copy_path.set_enabled(has_path);
+        self.menu_copy_result.set_enabled(has_result || has_path);
+        let (x, y) = nwg::GlobalCursor::position();
+        self.row_menu.popup(x, y);
+    }
+
+    fn copy_selected_path(&self) {
+        let Some(index) = self.results.selected_item() else {
+            return;
+        };
+        let path = self.state.borrow().row_paths.get(index).cloned();
+        if let Some(path) = path.filter(|p| !p.is_empty()) {
+            nwg::Clipboard::set_data_text(&self.window, &path);
+        }
+    }
+
+    fn copy_selected_result(&self) {
+        let Some(index) = self.results.selected_item() else {
+            return;
+        };
+        let state = self.state.borrow();
+        let path = state.row_paths.get(index).map(String::as_str).unwrap_or("");
+        let result = state
+            .row_results
+            .get(index)
+            .map(String::as_str)
+            .unwrap_or("");
+        let text = format_copy_row(path, result);
+        drop(state);
+        if !text.is_empty() {
+            nwg::Clipboard::set_data_text(&self.window, &text);
+        }
     }
 
     fn open_selected(&self, locate: bool) {
@@ -1208,13 +1336,22 @@ pub fn run(initial_path: Option<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+fn format_copy_row(path: &str, result: &str) -> String {
+    match (path.is_empty(), result.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => path.to_owned(),
+        (true, false) => result.to_owned(),
+        (false, false) => format!("{path}\t{result}"),
+    }
+}
+
 pub fn show_error(message: &str) {
     nwg::error_message("ATI", message);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::result_column_widths;
+    use super::{format_copy_row, result_column_widths};
 
     #[test]
     fn result_columns_fill_client_width_at_scaled_dpi() {
@@ -1227,5 +1364,16 @@ mod tests {
     fn result_columns_keep_each_column_visible_on_a_tiny_client() {
         let widths = result_column_widths(3, 1.5);
         assert_eq!(widths, [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn formats_context_menu_copy_row() {
+        assert_eq!(
+            format_copy_row("CDs/Disc.cue", "CUE 缺少 UTF-8 BOM"),
+            "CDs/Disc.cue\tCUE 缺少 UTF-8 BOM"
+        );
+        assert_eq!(format_copy_row("CDs/Disc.cue", ""), "CDs/Disc.cue");
+        assert_eq!(format_copy_row("", "全局警告"), "全局警告");
+        assert_eq!(format_copy_row("", ""), "");
     }
 }
