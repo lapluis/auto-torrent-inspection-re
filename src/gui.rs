@@ -1,7 +1,7 @@
 //! Native Windows GUI front-end backed by Win32 common controls.
 use crate::{
     inspect::{InspectControl, InspectError, InspectProgress},
-    model::{FileEntry, Report, Severity},
+    model::{FileEntry, Report},
     util::human_size,
 };
 use native_windows_gui as nwg;
@@ -20,21 +20,25 @@ use std::{
     thread,
 };
 use view_model::{
-    categories, category_matches, file_result, format_copy_row, issue_color, progress_text,
-    result_column_widths, split_path, worst_issue,
+    SeverityFilter, SortOrder, build_rows, categories, format_copy_row, progress_text,
+    result_column_widths, status_summary,
 };
 use windows_sys::Win32::UI::{
     HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext},
     WindowsAndMessaging::{
         GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-        SetWindowPos,
+        SendMessageW, SetWindowPos,
     },
 };
 
-const SIDEBAR: i32 = 174;
+const SIDEBAR: i32 = 178;
 const MARGIN: i32 = 12;
-const PATH_HEIGHT: i32 = 30;
+const PATH_HEIGHT: i32 = 28;
+const FILTER_HEIGHT: i32 = 28;
+const TOOLBAR_GAP: i32 = 8;
 const STATUS_HEIGHT: i32 = 24;
+const MIN_WINDOW_WIDTH: i32 = 760;
+const MIN_WINDOW_HEIGHT: i32 = 580;
 // 12 logical pixels is the 96-DPI pixel height of the standard 9-point Windows UI font.
 const UI_FONT_HEIGHT: u32 = 12;
 
@@ -43,6 +47,10 @@ const NM_CUSTOMDRAW: u32 = (-12_i32) as u32;
 const CDDS_PREPAINT: u32 = 1;
 const CDDS_ITEMPREPAINT: u32 = 0x0001_0001;
 const CDRF_NOTIFYITEMDRAW: isize = 0x20;
+const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = 0x1000 + 54;
+const LVS_EX_DOUBLEBUFFER: isize = 0x0001_0000;
+const VK_F5: u32 = 0x74;
+const VK_ESCAPE: u32 = 0x1B;
 
 #[repr(C)]
 struct NmHdr {
@@ -84,6 +92,7 @@ struct AppState {
     row_colors: Vec<(u32, u32)>,
     row_paths: Vec<String>,
     row_results: Vec<String>,
+    sort: Option<SortOrder>,
     scanning: bool,
 }
 
@@ -113,6 +122,9 @@ struct AtiApp {
     file_details: nwg::Button,
     inspection_log: nwg::Button,
     current_path: nwg::TextInput,
+    severity_filter: nwg::ComboBox<String>,
+    filter_query: nwg::TextInput,
+    clear_filter: nwg::Button,
     results: nwg::ListView,
     row_menu: nwg::Menu,
     menu_open: nwg::MenuItem,
@@ -137,7 +149,7 @@ impl AtiApp {
     fn build(initial_path: Option<PathBuf>) -> Result<Rc<Self>, nwg::NwgError> {
         let mut window = nwg::Window::default();
         nwg::Window::builder()
-            .size((900, 680))
+            .size((980, 700))
             .center(true)
             .title("Auto Torrent Inspection")
             .accept_files(true)
@@ -158,6 +170,9 @@ impl AtiApp {
         let mut file_details = nwg::Button::default();
         let mut inspection_log = nwg::Button::default();
         let mut current_path = nwg::TextInput::default();
+        let mut severity_filter = nwg::ComboBox::default();
+        let mut filter_query = nwg::TextInput::default();
+        let mut clear_filter = nwg::Button::default();
         let mut results = nwg::ListView::default();
         let mut status = nwg::StatusBar::default();
         let mut notice = nwg::Notice::default();
@@ -207,6 +222,25 @@ impl AtiApp {
             .parent(&window)
             .build(&mut current_path)?;
 
+        nwg::ComboBox::builder()
+            .collection(
+                SeverityFilter::LABELS
+                    .iter()
+                    .map(|label| (*label).to_owned())
+                    .collect(),
+            )
+            .selected_index(Some(0))
+            .parent(&window)
+            .build(&mut severity_filter)?;
+        nwg::TextInput::builder()
+            .placeholder_text(Some("按路径、文件名或检查结果筛选…"))
+            .parent(&window)
+            .build(&mut filter_query)?;
+        nwg::Button::builder()
+            .text("清空筛选")
+            .parent(&window)
+            .build(&mut clear_filter)?;
+
         nwg::ListView::builder()
             .position((SIDEBAR + MARGIN, MARGIN + PATH_HEIGHT))
             .size((550, 450))
@@ -245,6 +279,7 @@ impl AtiApp {
             text: Some("大小".into()),
         });
         results.set_headers_enabled(true);
+        enable_list_double_buffer(&results.handle);
 
         let mut row_menu = nwg::Menu::default();
         let mut menu_open = nwg::MenuItem::default();
@@ -305,6 +340,9 @@ impl AtiApp {
             file_details,
             inspection_log,
             current_path,
+            severity_filter,
+            filter_query,
+            clear_filter,
             results,
             row_menu,
             menu_open,
@@ -350,6 +388,34 @@ impl AtiApp {
                     }
                     nwg::Event::OnNotice => app.on_notice(),
                     nwg::Event::OnResize if handle == app.window.handle => app.layout(),
+                    nwg::Event::OnMinMaxInfo if handle == app.window.handle => {
+                        let scale = nwg::scale_factor();
+                        data.on_min_max().set_min_size(
+                            (MIN_WINDOW_WIDTH as f64 * scale).round() as i32,
+                            (MIN_WINDOW_HEIGHT as f64 * scale).round() as i32,
+                        );
+                    }
+                    nwg::Event::OnKeyPress => match data.on_key() {
+                        VK_F5 => {
+                            let state = app.state.borrow();
+                            let can_refresh = !state.scanning && state.current_path.is_some();
+                            drop(state);
+                            if can_refresh {
+                                app.inspect_current();
+                            }
+                        }
+                        VK_ESCAPE => {
+                            let scanning = app.state.borrow().scanning;
+                            if scanning {
+                                app.cancel_scan();
+                            } else if !app.filter_query.text().is_empty()
+                                || app.severity_filter.selection().unwrap_or(0) != 0
+                            {
+                                app.clear_filters();
+                            }
+                        }
+                        _ => {}
+                    },
                     nwg::Event::OnFileDrop if handle == app.window.handle => {
                         if let Some(path) = data.on_file_drop().files().first() {
                             app.load_path(PathBuf::from(path));
@@ -397,8 +463,21 @@ impl AtiApp {
                         let (row_index, _) = data.on_list_view_item_index();
                         app.show_row_context_menu(row_index);
                     }
+                    nwg::Event::OnListViewColumnClick if handle == app.results.handle => {
+                        let (_, col_index) = data.on_list_view_item_index();
+                        app.toggle_sort(col_index);
+                    }
                     nwg::Event::OnListViewItemChanged if handle == app.results.handle => {
                         app.sync_file_actions()
+                    }
+                    nwg::Event::OnTextInput if handle == app.filter_query.handle => {
+                        app.update_rows()
+                    }
+                    nwg::Event::OnComboxBoxSelection if handle == app.severity_filter.handle => {
+                        app.update_rows()
+                    }
+                    nwg::Event::OnButtonClick if handle == app.clear_filter.handle => {
+                        app.clear_filters()
                     }
                     nwg::Event::OnMenuItemSelected if handle == app.menu_open.handle => {
                         app.open_selected(false)
@@ -465,21 +544,86 @@ impl AtiApp {
         let height = height as i32;
         let content_x = SIDEBAR + MARGIN;
         let content_width = (width - content_x - MARGIN).max(240);
-        let list_y = MARGIN + PATH_HEIGHT;
+        let filter_y = MARGIN + PATH_HEIGHT + TOOLBAR_GAP;
+        let list_y = filter_y + FILTER_HEIGHT + TOOLBAR_GAP;
         let list_height = (height - list_y - STATUS_HEIGHT - MARGIN).max(160);
 
         self.current_path.set_position(content_x, MARGIN);
         self.current_path
             .set_size(content_width as u32, PATH_HEIGHT as u32);
+
+        let sev_w = 104_i32;
+        let clear_w = 82_i32;
+        let query_w = (content_width - sev_w - clear_w - TOOLBAR_GAP * 2).max(100);
+        self.severity_filter.set_position(content_x, filter_y);
+        self.severity_filter.set_size(sev_w as u32, 140);
+        self.filter_query
+            .set_position(content_x + sev_w + TOOLBAR_GAP, filter_y);
+        self.filter_query
+            .set_size(query_w as u32, FILTER_HEIGHT as u32);
+        self.clear_filter.set_position(
+            content_x + sev_w + TOOLBAR_GAP + query_w + TOOLBAR_GAP,
+            filter_y,
+        );
+        self.clear_filter
+            .set_size(clear_w as u32, FILTER_HEIGHT as u32);
+
         self.results.set_position(content_x, list_y);
         self.results
             .set_size(content_width as u32, list_height as u32);
         self.align_content_right_edges();
         self.fit_result_columns();
+        self.layout_sidebar(height);
+    }
 
-        let bottom = (height - STATUS_HEIGHT - 68).max(478);
+    fn layout_sidebar(&self, height: i32) {
+        let btn_w = (SIDEBAR - MARGIN * 2) as u32;
+        let btn_h = 30_i32;
+        let step = 36_i32;
+        let section_gap = 10_i32;
+        let mut y = MARGIN;
+
+        // Section 1: load & refresh
+        for button in [&self.load_torrent, &self.load_folder, &self.refresh] {
+            button.set_position(MARGIN, y);
+            button.set_size(btn_w, btn_h as u32);
+            y += step;
+        }
+
+        // Section 2: category & report views
+        y += section_gap;
+        self.category.set_position(MARGIN, y);
+        self.category.set_size(btn_w, 160);
+        y += 34;
+
+        for button in [
+            &self.info,
+            &self.tree,
+            &self.compare,
+            &self.torrent_diff,
+            &self.inspection_log,
+        ] {
+            if button.visible() {
+                button.set_position(MARGIN, y);
+                button.set_size(btn_w, btn_h as u32);
+                y += step;
+            }
+        }
+
+        // Section 3: selected file actions
+        y += section_gap;
+        for button in [&self.open_file, &self.locate_file, &self.file_details] {
+            button.set_position(MARGIN, y);
+            button.set_size(btn_w, btn_h as u32);
+            y += step;
+        }
+
+        // Bottom pinned controls
+        let bottom = (height - STATUS_HEIGHT - 68).max(y + section_gap);
         self.show_all.set_position(MARGIN, bottom);
+        self.show_all.set_size(btn_w, 24);
         self.fix_cue.set_position(MARGIN, bottom + 28);
+        self.fix_cue.set_size(btn_w, 28);
     }
 
     fn align_content_right_edges(&self) {
@@ -549,6 +693,9 @@ impl AtiApp {
         self.refresh.set_enabled(scanning || loaded);
         self.info.set_enabled(!scanning && loaded);
         self.category.set_enabled(!scanning && loaded);
+        self.severity_filter.set_enabled(!scanning && loaded);
+        self.filter_query.set_enabled(!scanning && loaded);
+        self.clear_filter.set_enabled(!scanning && loaded);
         self.show_all.set_enabled(!scanning && loaded);
         self.fix_cue.set_enabled(!scanning && loaded && !torrent);
         self.compare.set_enabled(!scanning && loaded);
@@ -560,6 +707,7 @@ impl AtiApp {
         self.inspection_log.set_enabled(!scanning && loaded);
         self.sync_file_actions();
         self.torrent_diff.set_visible(torrent);
+        self.layout();
     }
 
     fn choose_torrent(&self) {
@@ -721,54 +869,64 @@ impl AtiApp {
             .unwrap_or_else(|| "全部".into())
     }
 
+    fn selected_severity_filter(&self) -> SeverityFilter {
+        SeverityFilter::from_index(self.severity_filter.selection().unwrap_or(0))
+    }
+
+    fn clear_filters(&self) {
+        self.severity_filter.set_selection(Some(0));
+        self.filter_query.set_text("");
+        self.update_rows();
+    }
+
+    fn toggle_sort(&self, column: usize) {
+        if column >= 4 {
+            return;
+        }
+        let next = {
+            let mut state = self.state.borrow_mut();
+            let next = SortOrder::toggle(state.sort, column);
+            state.sort = Some(next);
+            next
+        };
+        for idx in 0..4 {
+            let arrow = if idx == next.column {
+                Some(if next.ascending {
+                    nwg::ListViewColumnSortArrow::Up
+                } else {
+                    nwg::ListViewColumnSortArrow::Down
+                })
+            } else {
+                None
+            };
+            self.results.set_column_sort_arrow(idx, arrow);
+        }
+        self.update_rows();
+    }
+
     fn update_rows(&self) {
-        let state = self.state.borrow();
-        let Some(report) = &state.report else { return };
         let category = self.selected_category();
         let show_all = self.show_all.check_state() == nwg::CheckBoxState::Checked;
-        let mut rows = Vec::new();
+        let severity_filter = self.selected_severity_filter();
+        let query = self.filter_query.text();
+        let filtered = category != "全部"
+            || severity_filter != SeverityFilter::All
+            || !query.trim().is_empty();
 
-        if show_all {
-            for file in report
-                .files
-                .iter()
-                .filter(|file| category_matches(&file.path, &category))
-            {
-                let issue = worst_issue(report, &file.path);
-                let (path, name) = split_path(&file.path);
-                rows.push((
-                    path.to_owned(),
-                    name.to_owned(),
-                    file_result(report, file),
-                    human_size(file.size),
-                    issue_color(issue),
-                ));
-            }
-        } else {
-            for issue in report.issues.iter().filter(|issue| {
-                issue.severity != Severity::Info && category_matches(&issue.path, &category)
-            }) {
-                let file = report.files.iter().find(|file| file.path == issue.path);
-                let (path, name, size) = file.map_or_else(
-                    || {
-                        let (path, name) = split_path(&issue.path);
-                        (path, name, String::new())
-                    },
-                    |file| {
-                        let (path, name) = split_path(&file.path);
-                        (path, name, human_size(file.size))
-                    },
-                );
-                rows.push((
-                    path.to_owned(),
-                    name.to_owned(),
-                    issue.message.clone(),
-                    size,
-                    issue_color(Some(issue)),
-                ));
-            }
-        }
-        drop(state);
+        let (rows, summary) = {
+            let state = self.state.borrow();
+            let Some(report) = &state.report else { return };
+            let rows = build_rows(
+                report,
+                &category,
+                show_all,
+                severity_filter,
+                &query,
+                state.sort,
+            );
+            let summary = status_summary(report, rows.len(), show_all, filtered);
+            (rows, summary)
+        };
 
         self.results.set_redraw(false);
         self.state.borrow_mut().row_paths.clear();
@@ -777,18 +935,19 @@ impl AtiApp {
         let mut colors = Vec::with_capacity(rows.len());
         let mut paths = Vec::with_capacity(rows.len());
         let mut row_results = Vec::with_capacity(rows.len());
-        for (path, name, result, size, (background, foreground)) in rows {
+        for (index, row) in rows.into_iter().enumerate() {
             self.results.insert_items_row(
                 None,
-                &[path.as_str(), name.as_str(), result.as_str(), size.as_str()],
+                &[
+                    row.path.as_str(),
+                    row.name.as_str(),
+                    row.result.as_str(),
+                    row.size_text.as_str(),
+                ],
             );
-            paths.push(if path.is_empty() || path == "." {
-                name.clone()
-            } else {
-                format!("{path}/{name}")
-            });
-            row_results.push(result);
-            colors.push((background, foreground));
+            colors.push(row.colors(index));
+            paths.push(row.full_path);
+            row_results.push(row.result);
         }
         let mut state = self.state.borrow_mut();
         state.row_colors = colors;
@@ -800,24 +959,7 @@ impl AtiApp {
         self.fit_result_columns();
         self.results.set_redraw(true);
         self.results.invalidate();
-
-        let state = self.state.borrow();
-        let report = state.report.as_ref().unwrap();
-        let row_count = self.results.len();
-        self.status.set_text(
-            0,
-            if row_count == 0 {
-                "状态正常, All Green".to_owned()
-            } else {
-                format!(
-                    "发现 {row_count} 个问题  ·  文件 {}  ·  错误 {}  ·  警告 {}",
-                    report.files.len(),
-                    report.error_count(),
-                    report.warning_count()
-                )
-            }
-            .as_str(),
-        );
+        self.status.set_text(0, &summary);
     }
 
     fn show_info(&self) {
@@ -1191,6 +1333,19 @@ impl AtiApp {
                 &self.window,
                 "CUE 修复失败",
                 &format!("{error}\n\n旧编码文件可使用 ati-cli fix-cue --encoding 编码名 预览。"),
+            );
+        }
+    }
+}
+
+pub(super) fn enable_list_double_buffer(handle: &nwg::ControlHandle) {
+    if let Some(hwnd) = handle.hwnd() {
+        unsafe {
+            SendMessageW(
+                hwnd as *mut _,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                LVS_EX_DOUBLEBUFFER as usize,
+                LVS_EX_DOUBLEBUFFER,
             );
         }
     }

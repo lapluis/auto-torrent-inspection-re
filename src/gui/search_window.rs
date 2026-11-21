@@ -112,6 +112,7 @@ impl SearchWindow {
             .build(&mut hint)?;
         let mut search = nwg::TextInput::default();
         nwg::TextInput::builder()
+            .placeholder_text(Some("输入关键词搜索全部条目（忽略大小写）…"))
             .parent(&window)
             .build(&mut search)?;
         let mut clear = nwg::Button::default();
@@ -137,6 +138,7 @@ impl SearchWindow {
             text: Some("完整路径 / 内容（可水平滚动）".into()),
             ..Default::default()
         });
+        super::enable_list_double_buffer(&list.handle);
         let mut detail = nwg::TextInput::default();
         nwg::TextInput::builder()
             .readonly(true)
@@ -170,45 +172,55 @@ impl SearchWindow {
             handler: RefCell::new(None),
         });
         let weak = Rc::downgrade(&app);
-        let handler = nwg::full_bind_event_handler(&app.window.handle, move |event, _, handle| {
-            let Some(app) = weak.upgrade() else { return };
-            match event {
-                nwg::Event::OnWindowClose if handle == app.window.handle => {
-                    app.window.set_visible(false)
-                }
-                nwg::Event::OnResize if handle == app.window.handle => app.layout(),
-                nwg::Event::OnTextInput if handle == app.search.handle => {
-                    app.apply_filter();
-                }
-                nwg::Event::OnComboxBoxSelection
-                    if app.filter.as_ref().is_some_and(|f| handle == f.handle) =>
-                {
-                    app.apply_filter()
-                }
-                nwg::Event::OnButtonClick if handle == app.clear.handle => app.search.set_text(""),
-                nwg::Event::OnButtonClick if handle == app.previous.handle => {
-                    let mut rows = app.rows.borrow_mut();
-                    rows.page = rows.page.saturating_sub(1);
-                    drop(rows);
-                    app.refresh();
-                }
-                nwg::Event::OnButtonClick if handle == app.next.handle => {
-                    let mut rows = app.rows.borrow_mut();
-                    rows.page = (rows.page + 1).min(rows.pages() - 1);
-                    drop(rows);
-                    app.refresh();
-                }
-                nwg::Event::OnListViewItemChanged if handle == app.list.handle => {
-                    let rows = app.rows.borrow();
-                    if let Some(index) = app.list.selected_item()
-                        && let Some(source) = rows.visible().get(index)
-                    {
-                        app.detail.set_text(&rows.rows[*source]);
+        let handler =
+            nwg::full_bind_event_handler(&app.window.handle, move |event, data, handle| {
+                let Some(app) = weak.upgrade() else { return };
+                match event {
+                    nwg::Event::OnWindowClose if handle == app.window.handle => {
+                        app.window.set_visible(false)
                     }
+                    nwg::Event::OnResize if handle == app.window.handle => app.layout(),
+                    nwg::Event::OnMinMaxInfo if handle == app.window.handle => {
+                        let scale = nwg::scale_factor();
+                        data.on_min_max().set_min_size(
+                            (520.0 * scale).round() as i32,
+                            (360.0 * scale).round() as i32,
+                        );
+                    }
+                    nwg::Event::OnTextInput if handle == app.search.handle => {
+                        app.apply_filter();
+                    }
+                    nwg::Event::OnComboxBoxSelection
+                        if app.filter.as_ref().is_some_and(|f| handle == f.handle) =>
+                    {
+                        app.apply_filter()
+                    }
+                    nwg::Event::OnButtonClick if handle == app.clear.handle => {
+                        app.search.set_text("")
+                    }
+                    nwg::Event::OnButtonClick if handle == app.previous.handle => {
+                        let mut rows = app.rows.borrow_mut();
+                        rows.page = rows.page.saturating_sub(1);
+                        drop(rows);
+                        app.refresh();
+                    }
+                    nwg::Event::OnButtonClick if handle == app.next.handle => {
+                        let mut rows = app.rows.borrow_mut();
+                        rows.page = (rows.page + 1).min(rows.pages() - 1);
+                        drop(rows);
+                        app.refresh();
+                    }
+                    nwg::Event::OnListViewItemChanged if handle == app.list.handle => {
+                        let rows = app.rows.borrow();
+                        if let Some(index) = app.list.selected_item()
+                            && let Some(source) = rows.visible().get(index)
+                        {
+                            app.detail.set_text(&rows.rows[*source]);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-        });
+            });
         *app.handler.borrow_mut() = Some(handler);
         app.layout();
         app.refresh();

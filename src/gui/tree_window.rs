@@ -291,6 +291,7 @@ impl TreeWindow {
 
         let mut search = nwg::TextInput::default();
         nwg::TextInput::builder()
+            .placeholder_text(Some("按路径关键词过滤目录树（忽略大小写）…"))
             .parent(&window)
             .build(&mut search)?;
 
@@ -355,6 +356,13 @@ impl TreeWindow {
                         app.window.set_visible(false)
                     }
                     nwg::Event::OnResize if handle == app.window.handle => app.layout(),
+                    nwg::Event::OnMinMaxInfo if handle == app.window.handle => {
+                        let scale = nwg::scale_factor();
+                        data.on_min_max().set_min_size(
+                            (540.0 * scale).round() as i32,
+                            (380.0 * scale).round() as i32,
+                        );
+                    }
                     nwg::Event::OnTextInput if handle == app.search.handle => app.apply_filter(),
                     nwg::Event::OnButtonClick if handle == app.clear.handle => {
                         app.search.set_text("")
