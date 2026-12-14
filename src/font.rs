@@ -7,10 +7,29 @@ use zip::ZipArchive;
 pub struct FontPackage {
     pub names: BTreeSet<String>,
     pub files: usize,
+    pub errors: Vec<String>,
     pub nested_paths: Vec<String>,
 }
 
-const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
+fn read_font(
+    reader: &mut dyn Read,
+    name: &str,
+    size: u64,
+    limit: u64,
+    out: &mut FontPackage,
+) -> std::io::Result<()> {
+    let mut data = Vec::new();
+    if size <= limit {
+        reader.take(limit + 1).read_to_end(&mut data)?;
+    }
+    if size > limit || data.len() as u64 > limit {
+        out.errors
+            .push(format!("字体条目超过 {limit} 字节限制: {name}"));
+    } else if let Err(error) = add_font(&data, out) {
+        out.errors.push(format!("{name}: {error}"));
+    }
+    Ok(())
+}
 
 fn is_font(name: &str) -> bool {
     matches!(
@@ -53,68 +72,76 @@ fn check_path(name: &str, out: &mut FontPackage) {
     }
 }
 
-fn inspect_zip(path: &Path) -> Result<FontPackage, String> {
+fn inspect_zip(path: &Path, limit: u64) -> Result<FontPackage, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
     let mut zip = ZipArchive::new(file).map_err(|error| error.to_string())?;
     let mut out = FontPackage::default();
     for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).map_err(|error| error.to_string())?;
+        let mut entry = match zip.by_index(index) {
+            Ok(entry) => entry,
+            Err(error) => {
+                out.errors.push(format!("条目 {index}: {error}"));
+                continue;
+            }
+        };
         let name = entry.name().to_string();
         if entry.is_dir() {
             continue;
         }
         check_path(&name, &mut out);
         if is_font(&name) {
-            if entry.size() > MAX_FONT_BYTES {
-                return Err(format!("字体条目过大: {name}"));
+            let size = entry.size();
+            if let Err(error) = read_font(&mut entry, &name, size, limit, &mut out) {
+                out.errors.push(format!("{name}: {error}"));
             }
-            let mut data = Vec::new();
-            entry
-                .read_to_end(&mut data)
-                .map_err(|error| error.to_string())?;
-            add_font(&data, &mut out)?;
         }
     }
     Ok(out)
 }
 
-fn inspect_7z(path: &Path) -> Result<FontPackage, String> {
+fn inspect_7z(path: &Path, limit: u64) -> Result<FontPackage, String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
     let len = file.metadata().map_err(|error| error.to_string())?.len();
     let mut archive =
         SevenZReader::new(file, len, Password::empty()).map_err(|error| error.to_string())?;
     let mut out = FontPackage::default();
-    archive
-        .for_each_entries(|entry, reader| {
-            if entry.is_directory() {
-                return Ok(true);
-            }
-            let name = entry.name().to_string();
-            check_path(&name, &mut out);
-            if is_font(&name) {
-                if entry.size() > MAX_FONT_BYTES {
-                    return Err(sevenz_rust::Error::other(format!("字体条目过大: {name}")));
-                }
-                let mut data = Vec::with_capacity(entry.size() as usize);
-                reader
-                    .read_to_end(&mut data)
-                    .map_err(sevenz_rust::Error::io)?;
-                add_font(&data, &mut out).map_err(sevenz_rust::Error::other)?;
-            }
-            Ok(true)
-        })
-        .map_err(|error| error.to_string())?;
+    if let Err(error) = archive.for_each_entries(|entry, reader| {
+        if entry.is_directory() {
+            return Ok(true);
+        }
+        let name = entry.name().to_string();
+        check_path(&name, &mut out);
+        if is_font(&name) {
+            read_font(reader, &name, entry.size(), limit, &mut out)
+                .map_err(sevenz_rust::Error::io)?;
+        }
+        // Bound the work needed to skip an entry in a solid archive.
+        if entry.size() > 512 * 1024 * 1024 {
+            return Err(sevenz_rust::Error::other(format!(
+                "无法跳过超大 7Z 条目: {name}"
+            )));
+        }
+        // Solid archives share a decoder, including skipped non-font entries.
+        std::io::copy(reader, &mut std::io::sink()).map_err(sevenz_rust::Error::io)?;
+        Ok(true)
+    }) {
+        out.errors.push(error.to_string());
+    }
     Ok(out)
 }
 
 pub fn inspect_package(path: &Path) -> Result<FontPackage, String> {
+    inspect_with_limit(path, 128 * 1024 * 1024)
+}
+
+pub(crate) fn inspect_with_limit(path: &Path, limit: u64) -> Result<FontPackage, String> {
     match path
         .extension()
         .map(|value| value.to_string_lossy().to_ascii_lowercase())
         .as_deref()
     {
-        Some("7z") => inspect_7z(path),
-        Some("zip") => inspect_zip(path),
+        Some("7z") => inspect_7z(path, limit),
+        Some("zip") => inspect_zip(path, limit),
         _ => Err("字体包必须是 7Z 或 ZIP".into()),
     }
 }
@@ -136,6 +163,16 @@ mod tests {
         check_path("fonts/a.ttf", &mut package);
         check_path("b.otf", &mut package);
         assert_eq!(package.nested_paths, ["fonts/a.ttf"]);
+    }
+
+    #[test]
+    fn oversized_and_invalid_entries_keep_previous_results() {
+        let mut out = FontPackage::default();
+        out.names.insert("Existing".into());
+        read_font(&mut &b"long"[..], "large.ttf", 4, 3, &mut out).unwrap();
+        read_font(&mut &b"bad"[..], "bad.ttf", 3, 3, &mut out).unwrap();
+        assert_eq!(out.errors.len(), 2);
+        assert!(out.names.contains("Existing"));
     }
 
     #[test]

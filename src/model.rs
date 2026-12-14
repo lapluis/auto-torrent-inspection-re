@@ -107,6 +107,11 @@ pub struct AssSummary {
     pub unexpected_tags: Vec<String>,
     pub packaged_fonts: Vec<String>,
     pub missing_fonts: Vec<String>,
+    pub unverified_fonts: Vec<String>,
+    #[serde(skip)]
+    pub(crate) defined_styles: std::collections::BTreeSet<String>,
+    #[serde(skip)]
+    pub(crate) used_styles: std::collections::BTreeSet<String>,
     pub unused_fonts: Vec<String>,
 }
 

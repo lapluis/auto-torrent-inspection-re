@@ -6,7 +6,7 @@ use crate::{
     model::{AssSummary, FileEntry, Issue, Report, Severity},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -224,6 +224,7 @@ pub(super) fn validate_tree_directories(r: &mut Report, root_name: &str, rules: 
         ));
     }
 
+    check_season_profiles(r, root_name, is_series, rules);
     let mut seasons = BTreeSet::new();
     let mut subdirectories = BTreeSet::new();
     for file in &r.files {
@@ -268,6 +269,47 @@ pub(super) fn validate_tree_directories(r: &mut Report, root_name: &str, rules: 
                 "子目录名不符合原版 ATI 规则",
             ));
         }
+    }
+}
+
+// Compare only direct children of each season. Extras and album videos have
+// independent profiles, and sidecars repeat the video name.
+fn check_season_profiles(r: &mut Report, root: &str, is_series: bool, rules: &RuleSet) {
+    let mut mismatches = BTreeMap::new();
+    for file in &r.files {
+        let (season, name) = match (is_series, file.path.split_once('/')) {
+            (false, None) => (root, file.path.as_str()),
+            (true, Some((season, name))) if !name.contains('/') => (season, name),
+            _ => continue,
+        };
+        if !name.ends_with(".mkv") && !name.ends_with(".mp4") {
+            continue;
+        }
+        let Some(declared) = rules
+            .season_name()
+            .captures(season)
+            .and_then(|c| c.name("ati_profile"))
+        else {
+            continue;
+        };
+        let Some(actual) = rules
+            .normal_file_name()
+            .captures(name)
+            .and_then(|c| c.name("ati_profile"))
+        else {
+            continue;
+        };
+        if declared.as_str() != actual.as_str() {
+            let key = (season, declared.as_str(), actual.as_str());
+            let (count, _) = mismatches.entry(key).or_insert((0usize, name));
+            *count += 1;
+        }
+    }
+    for ((season, declared, actual), (count, example)) in mismatches {
+        r.issues.push(Issue::new(
+            Severity::Error, "season-profile-mismatch", season,
+            format!("项目标题标记为 [{declared}]，但 {count} 个正片文件名标记为 [{actual}]，例如 {example}"),
+        ));
     }
 }
 
@@ -323,11 +365,19 @@ pub(super) fn check_font_package(
     rel: &str,
     summary: &mut AssSummary,
     issues: &mut Vec<Issue>,
+    limit: u64,
 ) {
-    match font::inspect_package(path) {
+    match font::inspect_with_limit(path, limit) {
         Ok(package) => {
             summary.packaged_fonts.extend(package.names);
-            if package.files == 0 {
+            if !package.errors.is_empty() {
+                issues.push(Issue::new(
+                    Severity::Error,
+                    "font-package-read",
+                    rel,
+                    package.errors.join("；"),
+                ));
+            } else if package.files == 0 {
                 issues.push(Issue::new(
                     Severity::Error,
                     "font-package-empty",
@@ -448,9 +498,18 @@ pub(super) fn check_image(
 }
 
 pub(super) fn check_ass_summary(r: &mut Report) {
-    for w in &r.ass.style_warnings {
-        r.issues
-            .push(Issue::new(Severity::Warning, "ass-style", "ASS", w));
+    for style in r.ass.defined_styles.difference(&r.ass.used_styles) {
+        if style.eq_ignore_ascii_case("Default") {
+            continue;
+        }
+        let message = format!("全项目未使用的Style: {style}");
+        r.ass.style_warnings.push(message.clone());
+        r.issues.push(Issue::new(
+            Severity::Info,
+            "ass-unused-style",
+            "ASS",
+            message,
+        ));
     }
     for t in &r.ass.unexpected_tags {
         r.issues.push(Issue::new(
@@ -473,7 +532,15 @@ pub(super) fn check_ass_summary(r: &mut Report) {
             .iter()
             .map(|name| name.trim().to_lowercase())
             .collect::<BTreeSet<_>>();
-        r.ass.missing_fonts = used.difference(&packaged).cloned().collect::<Vec<_>>();
+        let unmatched = used.difference(&packaged).cloned().collect::<Vec<_>>();
+        if r.issues
+            .iter()
+            .any(|issue| issue.code == "font-package-read")
+        {
+            r.ass.unverified_fonts = unmatched;
+            return;
+        }
+        r.ass.missing_fonts = unmatched;
         for name in &r.ass.missing_fonts {
             r.issues.push(Issue::new(
                 Severity::Error,
@@ -482,5 +549,37 @@ pub(super) fn check_ass_summary(r: &mut Report) {
                 format!("字体包缺少字幕实际使用的字体: {name}"),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    #[test]
+    fn incomplete_package_does_not_prove_fonts_missing() {
+        let mut report = Report::default();
+        report.ass.used_fonts = vec!["A".into(), "B".into()];
+        report.ass.packaged_fonts = vec!["a".into()];
+        report.issues.push(Issue::new(
+            Severity::Error,
+            "font-package-read",
+            "Fonts.7z",
+            "bad",
+        ));
+        check_ass_summary(&mut report);
+        assert_eq!(report.ass.unverified_fonts, ["b"]);
+        assert!(report.ass.missing_fonts.is_empty());
+        assert_eq!(report.issues.len(), 1);
+    }
+
+    #[test]
+    fn project_unused_styles_ignore_default_and_shared_styles() {
+        let mut report = Report::default();
+        report.ass.defined_styles = ["Default", "OP", "Other"].map(String::from).into();
+        report.ass.used_styles.insert("OP".into());
+        check_ass_summary(&mut report);
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].severity, Severity::Info);
+        assert!(report.issues[0].message.contains("Other"));
     }
 }

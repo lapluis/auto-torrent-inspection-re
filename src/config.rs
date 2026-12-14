@@ -12,6 +12,7 @@ const KNOWN_RULES: &[&str] = &[
     "ass-private-section",
     "ass-read",
     "ass-style",
+    "ass-unused-style",
     "audio-default-count",
     "audio-language",
     "cd-cover-count",
@@ -60,6 +61,7 @@ const KNOWN_RULES: &[&str] = &[
     "private-torrent",
     "scan-jpeg-extension",
     "scan-numbering",
+    "season-profile-mismatch",
     "single-file",
     "subtitle-default",
     "subtitle-language",
@@ -95,6 +97,7 @@ pub struct InspectionConfig {
 #[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
     pub max_path_chars: usize,
+    pub max_font_mib: u64,
     pub webp_max_dimension: usize,
     pub cover_short_edge_min: usize,
     pub cover_short_edge_warn_max: usize,
@@ -210,12 +213,12 @@ impl RuleSet {
             )?,
             season_name: compile(
                 "naming.profile_pattern",
-                &format!(r"^\[{group}\] {title} \[{profile}\]$"),
+                &format!(r"^\[{group}\] {title} \[(?<ati_profile>{profile})\]$"),
             )?,
             normal_file_name: compile(
                 "naming.av_format_pattern",
                 &format!(
-                    r"^\[{group}\] {title} (?:\[{title}\])?\[{profile}\]\[{av_format}\](?:(?:\.[A-Za-z0-9_&-]+)?\.ass|(?:\[[A-Za-z0-9_&-]+\])?\.(?:mkv|mp4))$"
+                    r"^\[{group}\] {title} (?:\[{title}\])?\[(?<ati_profile>{profile})\]\[{av_format}\](?:(?:\.[A-Za-z0-9_&-]+)?\.ass|(?:\[[A-Za-z0-9_&-]+\])?\.(?:mkv|mp4))$"
                 ),
             )?,
             special_file_name: compile(
@@ -297,7 +300,8 @@ fn validate(config: &InspectionConfig) -> Result<(), String> {
             config.schema_version
         ));
     }
-    if config.limits.max_path_chars == 0
+    if !(1..=512).contains(&config.limits.max_font_mib)
+        || config.limits.max_path_chars == 0
         || config.limits.webp_max_dimension == 0
         || config.limits.cover_short_edge_min == 0
         || config.limits.cover_short_edge_warn_max < config.limits.cover_short_edge_min

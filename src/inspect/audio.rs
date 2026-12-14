@@ -268,8 +268,8 @@ pub(super) fn check_flac(
     let channels = ((x >> 41) & 7) + 1;
     let bits = ((x >> 36) & 31) + 1;
     let samples = x & 0xfffffffff;
-    let raw = channels * bits / 8 * samples;
-    let size = data.len() as u64;
+    let raw = (channels * bits * samples).div_ceil(8);
+    let mut audio_size = None;
     let mut at = 4usize;
     let mut has_picture = false;
     let mut tags = Vec::new();
@@ -290,9 +290,19 @@ pub(super) fn check_flac(
         }
         at += length;
         if header & 0x80 != 0 {
+            audio_size = Some(data.len() - at);
             break;
         }
     }
+    let Some(audio_size) = audio_size else {
+        issues.push(Issue::new(
+            Severity::Error,
+            "invalid-signature",
+            rel,
+            "FLAC 元数据块不完整",
+        ));
+        return;
+    };
     let whole_track = has_cue_for_audio(p);
     entry.audio = Some(AudioInfo {
         sample_rate: rate,
@@ -330,7 +340,7 @@ pub(super) fn check_flac(
         }
     }
     if raw > 0 {
-        let ratio = size as f64 / raw as f64;
+        let ratio = audio_size as f64 / raw as f64;
         entry.details.push(format!(
             "{} Hz / {} bit / {:.2}%",
             rate,
@@ -389,4 +399,36 @@ fn parse_hires_album(album: &str) -> Option<(u64, u64)> {
         captures["bits"].parse().ok()?,
         captures["rate"].parse().ok()?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compression_excludes_picture_and_padding_but_checks_audio() {
+        let path = std::env::temp_dir().join(format!("ati-ratio-{}.flac", std::process::id()));
+        let rules = RuleSet::bundled().unwrap();
+        let mut data = b"fLaC".to_vec();
+        data.extend([0, 0, 0, 34]);
+        data.resize(42, 0);
+        // 100 stereo samples at 16 bits = 400 bytes of PCM.
+        let stream = (44100u64 << 44) | (1 << 41) | (15 << 36) | 100;
+        data[18..26].copy_from_slice(&stream.to_be_bytes());
+        data.extend([6, 0, 1, 0]);
+        data.extend([0; 256]);
+        data.extend([0x81, 0, 0, 64]);
+        data.extend([0; 64]);
+        let start = data.len();
+        for (bytes, warn) in [(200, false), (380, true)] {
+            data.resize(start + bytes, 0);
+            fs::write(&path, &data).unwrap();
+            let mut issues = Vec::new();
+            let mut entry = FileEntry::default();
+            check_flac(&path, "track.flac", &mut entry, &mut issues, &rules);
+            assert_eq!(issues.iter().any(|i| i.code == "flac-compression"), warn);
+            assert!(entry.details[0].contains(if warn { "95.00%" } else { "50.00%" }));
+        }
+        let _ = fs::remove_file(path);
+    }
 }

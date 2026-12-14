@@ -12,6 +12,27 @@ pub struct Torrent {
     pub single_file: bool,
 }
 
+// TorrentUtilsR compares individual components in case-insensitive natural order.
+fn natural_path_order(a: &[u8], b: &[u8]) -> bool {
+    let (Ok(a), Ok(b)) = (std::str::from_utf8(a), std::str::from_utf8(b)) else {
+        return false;
+    };
+    for (left, right) in a.split('/').zip(b.split('/')) {
+        let order = natord::compare_ignore_case(left, right);
+        if !order.is_eq() {
+            return order.is_lt();
+        }
+    }
+    a.split('/').count() <= b.split('/').count()
+}
+
+fn paths_in_order(paths: &[Vec<u8>]) -> bool {
+    paths.is_sorted()
+        || paths
+            .windows(2)
+            .all(|pair| natural_path_order(&pair[0], &pair[1]))
+}
+
 fn get<'a>(d: &'a BTreeMap<Vec<u8>, Value>, key: &[u8]) -> Option<&'a Value> {
     d.get(key)
 }
@@ -142,7 +163,7 @@ pub fn load(path: &Path) -> Result<Torrent, String> {
             audio: None,
         });
     }
-    let paths_sorted = raw_paths.windows(2).all(|pair| pair[0] <= pair[1]);
+    let paths_sorted = paths_in_order(&raw_paths);
     let has_v1_pieces = get(info, b"pieces").and_then(Value::bytes).is_some();
     let has_v2 = get(info, b"meta version").and_then(Value::int) == Some(2);
     let protocol = match (has_v1_pieces, has_v2) {
@@ -197,6 +218,22 @@ pub fn load(path: &Path) -> Result<Torrent, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sorting_requires_one_consistent_order() {
+        let sorted = |names: &[&str]| {
+            paths_in_order(
+                &names
+                    .iter()
+                    .map(|s| s.as_bytes().to_vec())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert!(sorted(&["[Fonts]", "CDs/2", "CDs/10", "Scans/a", "SPs/a"]));
+        assert!(sorted(&["CDs/10", "CDs/2", "SPs/a", "Scans/a", "[Fonts]"]));
+        assert!(!sorted(&["[Fonts]", "CDs/10", "CDs/2"]));
+        assert!(!sorted(&["b", "a"]));
+    }
+
     #[test]
     fn parses_minimal_torrent() {
         let dir = std::env::temp_dir();

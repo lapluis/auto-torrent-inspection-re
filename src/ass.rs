@@ -53,9 +53,7 @@ pub fn inspect(
         }
     }
     let mut styles = BTreeMap::new();
-    let mut used = BTreeSet::new();
     let mut fonts: BTreeSet<String> = out.used_fonts.iter().cloned().collect();
-    let mut warns: BTreeSet<String> = out.style_warnings.iter().cloned().collect();
     let mut tags: BTreeSet<String> = out.unexpected_tags.iter().cloned().collect();
     for (line_no, line) in text.lines().enumerate() {
         if let Some(rest) = line.strip_prefix("Style:") {
@@ -69,28 +67,40 @@ pub fn inspect(
         }
         if let Some(rest) = line.strip_prefix("Dialogue:") {
             let fields = rest.splitn(10, ',').map(str::trim).collect::<Vec<_>>();
-            if fields.len() > 3 {
-                let style = fields[3].trim_start_matches('*');
-                if let Some(font) = styles.get(style) {
-                    used.insert(style.to_string());
-                    fonts.insert(font.clone());
-                } else {
-                    warns.insert(format!("未定义的Style: {style}, 行号: {}", line_no + 1));
+            if let Some(style) = fields.get(3) {
+                let mut use_style = |name: &str| {
+                    if let Some(font) = styles.get(name) {
+                        out.used_styles.insert(name.to_string());
+                        fonts.insert(font.clone());
+                    } else {
+                        let message = format!("未定义的Style: {name}, 行号: {}", line_no + 1);
+                        out.style_warnings.push(format!("{rel}: {message}"));
+                        issues.push(Issue::new(Severity::Warning, "ass-style", rel, message));
+                    }
+                };
+                use_style(style.trim_start_matches('*'));
+                let text = fields.get(9).copied().unwrap_or_default();
+                let overrides = text
+                    .split('{')
+                    .skip(1)
+                    .filter_map(|block| block.split_once('}'))
+                    .flat_map(|(block, _)| block.split('\\').skip(1));
+                for tag in overrides.clone() {
+                    if let Some(reset) = tag.strip_prefix('r').map(str::trim)
+                        && !reset.is_empty()
+                        && !tag.starts_with("rnd")
+                    {
+                        use_style(reset);
+                    }
                 }
-            }
-            let mut at = 0;
-            while let Some(pos) = line[at..].find("\\fn") {
-                let start = at + pos + 3;
-                let end = line[start..]
-                    .find(['\\', '}'])
-                    .map_or(line.len(), |x| start + x);
-                let font = line[start..end].trim().trim_start_matches('@');
-                if !font.is_empty() {
-                    fonts.insert(font.to_string());
-                }
-                at = end;
-                if at >= line.len() {
-                    break;
+                for tag in overrides {
+                    if let Some(font) = tag
+                        .strip_prefix("fn")
+                        .map(|s| s.trim_end_matches(')').trim().trim_start_matches('@'))
+                        && !font.is_empty()
+                    {
+                        fonts.insert(font.to_string());
+                    }
                 }
             }
         }
@@ -120,13 +130,8 @@ pub fn inspect(
             }
         }
     }
-    for style in styles.keys() {
-        if !used.contains(style) {
-            warns.insert(format!("未使用的Style: {style}"));
-        }
-    }
+    out.defined_styles.extend(styles.into_keys());
     out.used_fonts = fonts.into_iter().collect();
-    out.style_warnings = warns.into_iter().collect();
     out.unexpected_tags = tags.into_iter().collect();
     Ok(())
 }
@@ -134,6 +139,25 @@ pub fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracks_resets_and_local_errors_across_files() {
+        let path = std::env::temp_dir().join(format!("ati-reset-{}.ass", std::process::id()));
+        let mut report = crate::model::Report::default();
+        for (rel, text) in [
+            ("a.ass", "hello"),
+            ("b.ass", r"{\rSong}test{\r}{\rMissing}"),
+        ] {
+            fs::write(&path,format!("\u{feff}Style: Main,A\r\nStyle: Song,B\r\nStyle: Default,C\r\nStyle: Unused,D\r\nDialogue: 0,0,0,Main,,0,0,0,,{text}\r\n")).unwrap();
+            inspect(&path, rel, &mut report.ass, &mut report.issues).unwrap();
+        }
+        let _ = fs::remove_file(path);
+        assert_eq!(report.ass.used_fonts, ["A", "B"]);
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].path, "b.ass");
+        assert!(report.issues[0].message.contains("Missing"));
+        assert!(report.ass.used_styles.contains("Song"));
+    }
 
     #[test]
     fn rejects_missing_bom_lf_and_private_sections() {

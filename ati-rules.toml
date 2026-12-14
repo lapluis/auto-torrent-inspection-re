@@ -4,6 +4,7 @@ schema_version = 1
 
 [limits]
 max_path_chars = 240
+max_font_mib = 128
 webp_max_dimension = 16383
 cover_short_edge_min = 750
 cover_short_edge_warn_max = 2000
@@ -52,6 +53,7 @@ ass-no-bom = { enabled = true, severity = "error" }
 ass-private-section = { enabled = true, severity = "error" }
 ass-read = { enabled = true, severity = "warning" }
 ass-style = { enabled = true, severity = "warning" }
+ass-unused-style = { enabled = true, severity = "info" }
 audio-default-count = { enabled = true, severity = "error" }
 audio-language = { enabled = true, severity = "error" }
 cd-cover-count = { enabled = true, severity = "error" }
@@ -98,6 +100,7 @@ path-too-long = { enabled = true, severity = "error" }
 private-torrent = { enabled = true, severity = "error" }
 scan-jpeg-extension = { enabled = true, severity = "error" }
 scan-numbering = { enabled = true, severity = "warning" }
+season-profile-mismatch = { enabled = true, severity = "error" }
 single-file = { enabled = true, severity = "warning" }
 subtitle-default = { enabled = true, severity = "error" }
 subtitle-language = { enabled = true, severity = "error" }

@@ -288,7 +288,13 @@ fn deep_file_checks(
                     || name.to_ascii_lowercase().contains("font")
             }) =>
         {
-            check_font_package(p, rel, ass_summary, issues)
+            check_font_package(
+                p,
+                rel,
+                ass_summary,
+                issues,
+                rules.config.limits.max_font_mib * 1024 * 1024,
+            )
         }
         "mkv" | "mka" => match crate::media::inspect(p, rel, rules) {
             Ok((details, media_issues)) => {
@@ -372,6 +378,54 @@ max_path_chars = 3
         base_file_checks(Path::new("abcd"), "abcd", 1, &mut issues, &rules);
         assert_eq!(issues[0].code, "path-too-long");
         assert!(issues[0].message.contains('3'));
+    }
+
+    #[test]
+    fn season_profile_groups_video_mismatches_and_ignores_extras() {
+        let root = "[VCB-Studio] Show [Ma10p_1080p]";
+        let mut report = Report::default();
+        for name in [
+            "[VCB-Studio] Show [01][Ma444-10p_1080p][x265_flac_aac].mkv",
+            "[VCB-Studio] Show [02][Ma444-10p_1080p][x265_flac].mkv",
+            "[VCB-Studio] Show [03][Ma10p_1080p][x265_flac].mkv",
+            "[VCB-Studio] Show [01][Ma444-10p_1080p][x265_flac_aac].SC.ass",
+            "SPs/[VCB-Studio] Show [CM01][720p][x264_aac].mp4",
+            "CDs/[VCB-Studio] Show [MV][720p][x264_aac].mkv",
+        ] {
+            report.files.push(FileEntry {
+                path: name.into(),
+                ..Default::default()
+            });
+        }
+        validate_tree_directories(&mut report, root, &RuleSet::bundled().unwrap());
+        assert_eq!(report.issues.len(), 1);
+        let issue = &report.issues[0];
+        assert_eq!(issue.code, "season-profile-mismatch");
+        assert_eq!(issue.path, root);
+        assert!(issue.message.contains("2 个正片"));
+        assert!(issue.message.contains("[Ma444-10p_1080p]"));
+    }
+
+    #[test]
+    fn season_profile_checks_series_separately_and_can_be_disabled() {
+        let mut report = Report::default();
+        for name in [
+            "[VCB-Studio] First [1080p]/[VCB-Studio] First [1080p][x264_aac].mp4",
+            "[VCB-Studio] Second [720p]/[VCB-Studio] Second [1080p][x264_aac].mp4",
+            "[VCB-Studio] Second [720p]/SPs/[VCB-Studio] Second [PV][1080p][x264_aac].mp4",
+        ] {
+            report.files.push(FileEntry {
+                path: name.into(),
+                ..Default::default()
+            });
+        }
+        let rules = RuleSet::from_toml("[rules.season-profile-mismatch]\nenabled = false").unwrap();
+        validate_tree_directories(&mut report, "[VCB-Studio] Series", &rules);
+        assert_eq!(report.issues.len(), 1);
+        assert_eq!(report.issues[0].path, "[VCB-Studio] Second [720p]");
+        assert!(report.issues[0].message.contains("1 个正片"));
+        rules.apply(&mut report);
+        assert!(report.issues.is_empty());
     }
 
     #[test]

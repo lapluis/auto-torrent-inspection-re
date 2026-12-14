@@ -8,20 +8,25 @@
 
 - 解析 bencode 与单/多文件 torrent，兼容 `name.utf-8`、声明编码和常见 GBK 老种子
 - 展示 Tracker 分层、comment/source、创建者、私有标记、piece size、SHA-1 info hash 与 magnet
-- 检查 BitTorrent V1、完整路径排序、UTF-8 名称、public 标记、4/8/16 MiB 区块、版本化种子文件名与 announce/Tracker 一致性
+- 检查 BitTorrent V1、完整路径排序（整份清单采用字节序或 TorrentUtilsR 分段自然排序）、UTF-8 名称、public 标记、4/8/16 MiB 区块、版本化种子文件名与 announce/Tracker 一致性
 
 ### 目录、媒体与字幕
 
 - 检查 VCB-S 命名、路径长度、组合/零宽字符、空文件与文件签名
+- 对照项目或季度目录与直属 MKV、MP4 正片文件名的规格标签，按不一致的标签汇总数量和示例（season-profile-mismatch）。目录和种子均适用，跳过 SPs 等子目录及外挂文件。
 - 解析 Matroska 轨道和章节，检查语言、Default、逐行扫描、章节起点/编号/语言，并核对文件名中的视频/音频格式与轨道数量；MKA 继承同目录同名 MKV 的命名
 - 检查 ASS 的 UTF-8 BOM、CRLF、Aegisub 隐私字段、字体、Style 与 mod 标签；读取 7Z/ZIP 内 TTF/OTF 名称并报告缺失字体和错误打包层级
 - 检查 PNG 压缩率（阈值可配置）与 WEBP 最大边
+
+分辨率检查允许宽度为 1280、1920、3840 的视频在宽高比不超过 2.5:1 的横向裁边范围内沿用 720p、1080p、4K 标记，也接受实际高度标记。
+
+ASS 检查按文件定位未定义样式，统计 Dialogue 和 `\r` 引用。全项目均未引用的非 Default 样式默认只显示为信息（`ass-unused-style`）。单个字体默认最多读取 128 MiB，可通过 `limits.max_font_mib` 调整（1～512）。字体包读取不完整时，保留已识别字体，无法核实的引用列入 `ass.unverified_fonts`。
 
 ### 专辑与扫图
 
 - 检查 CUE 的 UTF-8 BOM、音频引用和 comment；仅被 CUE 引用的 FLAC/WavPack 按整轨处理
 - 自动区分 EAC、XLD 与未知日志，校验 EAC 的 Rijndael-256 和 XLD 完整性签名
-- 提取 FLAC STREAMINFO、PICTURE 与 Vorbis Comment，核对 Hi-Res 声明；无对应 CUE 的 FLAC 按分轨检查嵌入封面
+- 提取 FLAC STREAMINFO、PICTURE 与 Vorbis Comment，排除所有元数据块后计算音频压缩率，核对 Hi-Res 声明；无对应 CUE 的 FLAC 按分轨检查嵌入封面
 - 检查专辑格式、Cover、禁止文件，以及扫图扩展名、尺寸和连续编号
 - 按大小+扩展名发现重复文件；本地深度扫描再以标准 CRC32 确认
 

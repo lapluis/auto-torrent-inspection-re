@@ -289,15 +289,25 @@ fn check_chapters(path: &str, facts: &MediaFacts, issues: &mut Vec<Issue>, rules
 
 fn check_filename_codecs(path: &str, facts: &MediaFacts, issues: &mut Vec<Issue>) {
     let lower = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let codecs = lower
+        .split('[')
+        .filter_map(|s| s.split_once(']'))
+        .map(|(group, _)| group)
+        .find(|group| matches!(group.split('_').next(), Some("x264" | "x265" | "svtav1")))
+        .unwrap_or_default();
     for label in ["flac", "aac", "eac3", "ac3", "dts"] {
-        static COUNTED: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?:^|_)(?<count>[0-9]*)(?<codec>flac|aac|eac3|ac3|dts)(?:_|\])").unwrap()
-        });
-        let declared = COUNTED
-            .captures_iter(&lower)
-            .find(|capture| &capture["codec"] == label)
-            .map(|capture| capture["count"].parse::<usize>().unwrap_or(1))
-            .unwrap_or(0);
+        let declared = codecs
+            .split('_')
+            .skip(1)
+            .filter_map(|token| {
+                let prefix = token.strip_suffix(label)?;
+                if prefix.is_empty() {
+                    Some(1)
+                } else {
+                    prefix.parse::<usize>().ok()
+                }
+            })
+            .fold(0usize, usize::saturating_add);
         let actual = facts
             .tracks
             .iter()
@@ -317,15 +327,7 @@ fn check_filename_codecs(path: &str, facts: &MediaFacts, issues: &mut Vec<Issue>
         .iter()
         .find(|track| track.kind == TrackKind::Video);
     if let Some(track) = video {
-        let expected_codec = if lower.contains("[x264") {
-            Some("x264")
-        } else if lower.contains("[x265") {
-            Some("x265")
-        } else if lower.contains("[svtav1") {
-            Some("svtav1")
-        } else {
-            None
-        };
+        let expected_codec = codecs.split('_').next().filter(|s| !s.is_empty());
         let actual_codec = video_codec_label(&track.codec);
         if expected_codec.is_some() && expected_codec != actual_codec {
             issues.push(Issue::new(
@@ -339,17 +341,19 @@ fn check_filename_codecs(path: &str, facts: &MediaFacts, issues: &mut Vec<Issue>
                 ),
             ));
         }
-        if let Some((_, height)) = track.dimensions
+        if let Some((width, height)) = track.dimensions
             && let Some(captures) = RESOLUTION.captures(&lower)
         {
             let declared = &captures["resolution"];
-            let actual = resolution_label(height);
-            if declared != actual {
+            let actual = resolution_label(width, height);
+            if declared != actual && declared != format!("{height}p") {
                 issues.push(Issue::new(
                     Severity::Error,
                     "filename-resolution",
                     path,
-                    format!("文件名声明 {declared}，实际高度为 {height}（应标记 {actual}）"),
+                    format!(
+                        "文件名声明 {declared}，实际尺寸为 {width}×{height}（建议标记 {actual}）"
+                    ),
                 ));
             }
         }
@@ -382,7 +386,14 @@ fn video_codec_label(codec_id: &str) -> Option<&'static str> {
     }
 }
 
-fn resolution_label(height: u64) -> String {
+fn resolution_label(width: u64, height: u64) -> String {
+    // Full-width scope crops up to 2.5:1 can retain the source label.
+    match (width, height) {
+        (3840, 1536..=2160) => return "4k".into(),
+        (1920, 768..=1080) => return "1080p".into(),
+        (1280, 512..=720) => return "720p".into(),
+        _ => {}
+    }
     match height {
         2000..=2160 => "4k".into(),
         1000..=1080 => "1080p".into(),
@@ -502,8 +513,32 @@ mod tests {
 
     #[test]
     fn cropped_heights_keep_standard_resolution_labels() {
-        assert_eq!(resolution_label(1072), "1080p");
-        assert_eq!(resolution_label(816), "816p");
+        assert_eq!(resolution_label(1920, 1072), "1080p");
+        assert_eq!(resolution_label(1920, 816), "1080p");
+        assert_eq!(resolution_label(1920, 768), "1080p");
+        assert_eq!(resolution_label(1280, 544), "720p");
+        assert_eq!(resolution_label(3840, 1608), "4k");
+        assert_eq!(resolution_label(1366, 768), "768p");
+        assert_eq!(resolution_label(1920, 720), "720p");
+    }
+
+    #[test]
+    fn adjacent_codecs_and_counts_are_checked_independently() {
+        let flac = track(TrackKind::Audio, Some("jpn"), true);
+        let mut aac = flac.clone();
+        aac.codec = "A_AAC".into();
+        let mut facts = MediaFacts {
+            tracks: vec![flac.clone(), aac],
+            ..Default::default()
+        };
+        let mut issues = Vec::new();
+        check_filename_codecs("[x265_flac_aac].mkv", &facts, &mut issues);
+        facts.tracks.push(flac);
+        check_filename_codecs("[x265_2flac_aac].mkv", &facts, &mut issues);
+        assert!(issues.is_empty());
+        check_filename_codecs("[x265_2flac].mkv", &facts, &mut issues);
+        assert_eq!(issues.len(), 1);
+        assert!(issues[0].message.contains("aac"));
     }
 
     #[test]
