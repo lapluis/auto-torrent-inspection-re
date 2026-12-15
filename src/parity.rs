@@ -1,103 +1,113 @@
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
-static EP_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?P<pre>[^0-9\[\]]*)?(?P<num>[0-9]+)(?:[vV][0-9]+)?$").unwrap());
-static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]*)\]").unwrap());
-static EXT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i-u)\.(mkv|mp4)$").unwrap());
-struct Entry {
-    parent: String,
-    group: String,
-    title: String,
-    kind: String,
-    num: u32,
-}
-fn parse(p: &str) -> Option<Entry> {
-    let path = std::path::Path::new(p);
-    let file = path.file_name()?.to_str()?;
-    let cap = EXT_RE.find(file)?;
-    let stem = &file[..cap.start()];
-    let toks: Vec<regex::Captures<'_>> = TOKEN_RE.captures_iter(stem).collect();
-    if toks.len() < 2 {
-        return None;
-    }
-    let group = toks[0].get(1)?.as_str();
-    if !file.starts_with('[') || !group.contains("VCB-S") {
-        return None;
-    }
-    let idx = 1;
-    let tag = toks[idx].get(1)?.as_str();
-    let m = EP_RE.captures(tag)?;
-    let kind = m
-        .name("pre")
-        .map(|x| x.as_str())
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    let num: u32 = m.name("num")?.as_str().parse().ok()?;
-    let title = stem[toks[0].get(0)?.end()..toks[idx].get(0)?.start()]
-        .trim()
-        .to_string();
-    let parent = path
-        .parent()
-        .map(|x| x.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    Some(Entry {
-        parent,
-        group: group.to_string(),
-        title,
-        kind,
-        num,
-    })
-}
-pub fn numbering_gaps(paths: &[String]) -> Vec<(String, String)> {
-    type Group = (String, String, String, String);
-    let mut groups: BTreeMap<Group, BTreeMap<u32, ()>> = BTreeMap::new();
-    for p in paths {
-        if let Some(e) = parse(p) {
-            groups
-                .entry((e.parent, e.group, e.title, e.kind))
-                .or_default()
-                .insert(e.num, ());
-        }
-    }
-    let mut out = Vec::new();
-    for ((parent, group, title, kind), nums) in groups {
-        let v: Vec<u32> = nums.keys().copied().collect();
+// Parse the first bracket after the title only. _EP03 refers to the
+// source episode, not the ordinal of an NC item. Never expand a range.
+static EP_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"^(?<kind>[^0-9\[\]]*?)(?<num>[0-9]+)(?:-(?<end>[0-9]+))?(?:[vV][0-9]+)?(?:_EP[0-9]+(?:[-&][0-9]+)*|_[0-9]+)?(?: ?\([^)]+\))?$"
+).unwrap()
+});
 
-        let mut parts: Vec<String> = Vec::new();
-        if v[0] > 1 {
-            parts.push("缺少开篇编号".to_string());
-        }
-        let mut ranges: Vec<String> = Vec::new();
-        let mut prev = v[0];
-        for &n in &v[1..] {
-            if n > prev.saturating_add(1) {
-                if ranges.len() < 8 {
-                    ranges.push(format!("{:02}-{:02}", prev + 1, n - 1));
-                } else if ranges.len() == 8 {
-                    ranges.push("…".to_string());
-                }
-            }
-            prev = n;
-        }
-        if !ranges.is_empty() {
-            parts.push(format!("缺少 {}", ranges.join("、")));
-        }
-        if parts.is_empty() {
+pub fn numbering_gaps(paths: &[String]) -> Vec<(String, String)> {
+    use crate::naming::{in_area, is_video, split};
+    type Group<'a> = (&'a str, &'a str, String);
+    let mut groups: BTreeMap<Group<'_>, Vec<(u32, u32, &str)>> = BTreeMap::new();
+    // Repeated torrent paths have their own error. A different file with
+    // the same episode label is still a numbering problem.
+    let mut seen = std::collections::BTreeSet::new();
+    for path in paths {
+        if !seen.insert(path.as_str()) {
             continue;
         }
-        let label = format!("[{group}] {title} {kind}")
-            .chars()
-            .take(80)
-            .collect::<String>();
-        let mut msg = format!("{label} 编号可能不连续：{}", parts.join("；"));
-        if msg.chars().count() > 200 {
-            msg = msg.chars().take(199).collect::<String>() + "…";
+        let (parent, name) = split(path);
+        if !is_video(name) || in_area(path, "CDs") || in_area(path, "Scans") {
+            continue;
         }
-        out.push((parent, msg));
+        let Some((group, rest)) = name.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+            continue;
+        };
+        if !group.contains("VCB-S") {
+            continue;
+        }
+        let Some((_, tags)) = rest.split_once('[') else {
+            continue;
+        };
+        let Some((label, _)) = tags.split_once(']') else {
+            continue;
+        };
+        let Some(m) = EP_RE.captures(label) else {
+            continue;
+        };
+        let Ok(start) = m["num"].parse::<u32>() else {
+            continue;
+        };
+        let end = m
+            .name("end")
+            .and_then(|v| v.as_str().parse().ok())
+            .unwrap_or(start);
+        let kind = m["kind"].trim_end().to_ascii_uppercase();
+        let title = name[..name.len() - tags.len() - 1].trim();
+        groups
+            .entry((parent, title, kind))
+            .or_default()
+            .push((start, end, label));
+    }
+    let mut out = Vec::new();
+    for ((parent, title, kind), mut entries) in groups {
+        entries.sort_unstable();
+        let mut problems = Vec::new();
+        let (first, _, _) = entries[0];
+        if first > 1 {
+            problems.push(if first == 2 {
+                "缺少 01".to_owned()
+            } else {
+                format!("缺少 01-{:02}", first - 1)
+            });
+        }
+        let mut previous = None;
+        let mut high = first;
+        for (start, end, label) in entries {
+            if start > high.saturating_add(1) {
+                problems.push(if start - high == 2 {
+                    format!("缺少 {:02}", high + 1)
+                } else {
+                    format!("缺少 {:02}-{:02}", high + 1, start - 1)
+                });
+            }
+            if previous == Some((start, end, label)) {
+                problems.push(format!("编号 {label} 重复"));
+            }
+            if end < start {
+                problems.push(format!("区间倒置 {label}"));
+            }
+            previous = Some((start, end, label));
+            high = high.max(start).max(end);
+            if problems.len() >= 8 {
+                problems.push("…".into());
+                break;
+            }
+        }
+        if !problems.is_empty() {
+            let group = format!("{title} {kind}")
+                .trim_end()
+                .chars()
+                .take(80)
+                .collect::<String>();
+            let msg = format!("{group} 编号可能不连续，{}", problems.join("，"));
+            out.push((
+                if parent.is_empty() {
+                    ".".to_string()
+                } else {
+                    parent.to_string()
+                },
+                msg.chars().take(200).collect(),
+            ));
+        }
     }
     out
 }
+
 pub fn png_ratio(header: &[u8], file_size: u64) -> Result<Option<f64>, String> {
     const SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
     if header.len() < 33 {

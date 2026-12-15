@@ -1,6 +1,6 @@
 use crate::{
     bencode::{self, Value},
-    model::{FileEntry, TorrentMeta},
+    model::{FileEntry, Issue, Severity, TorrentMeta},
     util::{decode_text, hex, sha1, url_encode},
 };
 use std::{collections::BTreeMap, fs, path::Path};
@@ -10,6 +10,7 @@ pub struct Torrent {
     pub meta: TorrentMeta,
     pub files: Vec<FileEntry>,
     pub single_file: bool,
+    pub issues: Vec<Issue>,
 }
 
 // TorrentUtilsR compares individual components in case-insensitive natural order.
@@ -52,12 +53,137 @@ fn preferred_text(d: &BTreeMap<Vec<u8>, Value>, key: &[u8], declared: Option<&st
     }
 }
 
-fn preferred_bytes<'a>(d: &'a BTreeMap<Vec<u8>, Value>, key: &[u8]) -> Option<&'a [u8]> {
-    let mut utf = key.to_vec();
-    utf.extend_from_slice(b".utf-8");
-    get(d, &utf)
-        .and_then(Value::bytes)
-        .or_else(|| get(d, key).and_then(Value::bytes))
+fn component(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && !matches!(bytes, b"." | b"..")
+        && !bytes.iter().any(|byte| matches!(byte, 0 | b'/' | b'\\'))
+}
+
+fn path_parts(value: &Value) -> Option<Vec<&[u8]>> {
+    let parts = value.list()?;
+    if parts.is_empty() {
+        return None;
+    }
+    parts
+        .iter()
+        .map(|v| v.bytes().filter(|bytes| component(bytes)))
+        .collect()
+}
+
+#[derive(Default)]
+struct FileList {
+    entries: Vec<FileEntry>,
+    raw: Vec<Vec<u8>>,
+    seen: std::collections::BTreeSet<String>,
+    issues: Vec<Issue>,
+    invalid_encoding: bool,
+    size: u64,
+}
+
+impl FileList {
+    fn invalid(&mut self, index: usize, message: &str) {
+        let subject = if index == 0 {
+            "info".to_owned()
+        } else {
+            format!("info.files[{index}]")
+        };
+        self.issues.push(Issue::new(
+            Severity::Error,
+            "torrent-entry",
+            subject,
+            message,
+        ));
+    }
+
+    fn validate_name(&mut self, info: &BTreeMap<Vec<u8>, Value>) {
+        let name = get(info, b"name").and_then(Value::bytes);
+        let alias = get(info, b"name.utf-8").and_then(Value::bytes);
+        if name.is_none_or(|s| !component(s))
+            || (get(info, b"name.utf-8").is_some() && alias.is_none_or(|s| !component(s)))
+        {
+            self.invalid(0, "缺少种子名或名称字段类型、内容无效");
+        }
+        self.invalid_encoding = name
+            .into_iter()
+            .chain(alias)
+            .any(|v| std::str::from_utf8(v).is_err());
+        if !self.invalid_encoding && name.is_some() && alias.is_some() && name != alias {
+            self.issues.push(Issue::new(
+                Severity::Error,
+                "torrent-name-conflict",
+                "info",
+                "name 与 name.utf-8 不一致",
+            ));
+        }
+    }
+    fn push(&mut self, index: usize, file: &Value, declared: Option<&str>) {
+        let Some(fd) = file.dict() else {
+            self.invalid(index, "文件条目不是字典");
+            return;
+        };
+        let size = get(fd, b"length")
+            .and_then(Value::int)
+            .and_then(|n| u64::try_from(n).ok());
+        if size.is_none() {
+            self.invalid(index, "缺少有效文件长度");
+        }
+        let size = size.unwrap_or_default();
+        // Padding and malformed path entries still occupy bytes in the piece stream.
+        if let Some(sum) = self.size.checked_add(size) {
+            self.size = sum;
+        } else {
+            self.invalid(index, "文件总长度溢出");
+        }
+        let primary = get(fd, b"path").and_then(path_parts);
+        let alias = get(fd, b"path.utf-8").and_then(path_parts);
+        if primary.is_none() || get(fd, b"path.utf-8").is_some() && alias.is_none() {
+            self.invalid(index, "路径字段缺失或含无效的路径分量");
+        }
+        let valid_utf8 = primary
+            .iter()
+            .chain(&alias)
+            .flatten()
+            .all(|part| std::str::from_utf8(part).is_ok());
+        self.invalid_encoding |= !valid_utf8;
+        if valid_utf8 && primary.is_some() && alias.is_some() && primary != alias {
+            self.issues.push(Issue::new(
+                Severity::Error,
+                "torrent-name-conflict",
+                format!("info.files[{index}]"),
+                "path 与 path.utf-8 不一致",
+            ));
+        }
+        let Some(parts) = alias.as_ref().or(primary.as_ref()) else {
+            return;
+        };
+        let path = parts
+            .iter()
+            .map(|v| decode_text(v, declared))
+            .collect::<Vec<_>>()
+            .join("/");
+        if !self.seen.insert(path.to_lowercase()) {
+            self.issues.push(Issue::new(
+                Severity::Error,
+                "torrent-duplicate-path",
+                &path,
+                "种子文件清单中有重复路径（忽略大小写）",
+            ));
+        }
+        self.raw.push(primary.as_ref().unwrap_or(parts).join(&b'/'));
+        if path
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .starts_with("_____padding_file")
+        {
+            return;
+        }
+        self.entries.push(FileEntry {
+            path,
+            size,
+            ..Default::default()
+        });
+    }
 }
 
 pub fn load(path: &Path) -> Result<Torrent, String> {
@@ -100,70 +226,37 @@ pub fn load(path: &Path) -> Result<Torrent, String> {
             magnet.push_str(&url_encode(tr));
         }
     }
-    let mut files = Vec::new();
-    let mut total_size = 0u64;
+    let mut list = FileList::default();
+    list.validate_name(info);
     let single_file = get(info, b"files").is_none();
-    let mut names_utf8 =
-        preferred_bytes(info, b"name").is_some_and(|x| std::str::from_utf8(x).is_ok());
-    let mut raw_paths = Vec::<Vec<u8>>::new();
-    if let Some(xs) = get(info, b"files").and_then(Value::list) {
-        for x in xs {
-            let Some(fd) = x.dict() else { continue };
-            let file_size = get(fd, b"length").and_then(Value::int).unwrap_or(0).max(0) as u64;
-            total_size = total_size.saturating_add(file_size);
-            let Some(parts) = get(fd, b"path.utf-8")
-                .or_else(|| get(fd, b"path"))
-                .and_then(Value::list)
-            else {
-                continue;
-            };
-            let components = parts
-                .iter()
-                .map(|v| text(Some(v), declared_opt))
-                .collect::<Vec<_>>();
-            let raw_components = parts
-                .iter()
-                .map(|value| value.bytes().unwrap_or_default().to_vec())
-                .collect::<Vec<_>>();
-            names_utf8 &= raw_components
-                .iter()
-                .all(|component| std::str::from_utf8(component).is_ok());
-            raw_paths.push(raw_components.iter().enumerate().fold(
-                Vec::new(),
-                |mut path, (index, component)| {
-                    if index > 0 {
-                        path.push(b'/');
-                    }
-                    path.extend_from_slice(component);
-                    path
-                },
-            ));
-            if components
-                .last()
-                .is_some_and(|s| s.starts_with("_____padding_file"))
-            {
-                continue;
+    if let Some(files) = get(info, b"files") {
+        if get(info, b"length").is_some() {
+            list.invalid(0, "同时包含 files 和单文件 length 字段");
+        }
+        if let Some(values) = files.list().filter(|xs| !xs.is_empty()) {
+            for (i, file) in values.iter().enumerate() {
+                list.push(i + 1, file, declared_opt);
             }
-            files.push(FileEntry {
-                path: components.join("/"),
-                size: file_size,
-                details: Vec::new(),
-                audio: None,
-            });
+        } else {
+            list.invalid(0, "files 必须是非空文件列表");
         }
     } else {
-        total_size = get(info, b"length")
+        let length = get(info, b"length")
             .and_then(Value::int)
-            .unwrap_or(0)
-            .max(0) as u64;
-        files.push(FileEntry {
+            .and_then(|n| u64::try_from(n).ok());
+        if length.is_none() {
+            list.invalid(0, "单文件种子缺少有效文件长度");
+        }
+        list.size = length.unwrap_or_default();
+        list.entries.push(FileEntry {
             path: name.clone(),
-            size: total_size,
-            details: Vec::new(),
-            audio: None,
+            size: list.size,
+            ..Default::default()
         });
     }
-    let paths_sorted = paths_in_order(&raw_paths);
+    let total_size = list.size;
+    let paths_sorted = paths_in_order(&list.raw);
+    let names_utf8 = !list.invalid_encoding;
     let has_v1_pieces = get(info, b"pieces").and_then(Value::bytes).is_some();
     let has_v2 = get(info, b"meta version").and_then(Value::int) == Some(2);
     let protocol = match (has_v1_pieces, has_v2) {
@@ -207,10 +300,12 @@ pub fn load(path: &Path) -> Result<Torrent, String> {
             protocol: protocol.into(),
             paths_sorted,
             names_utf8,
+            announce,
             announce_matches_first_tracker,
             piece_hashes_valid,
         },
-        files,
+        files: list.entries,
+        issues: list.issues,
         single_file,
     })
 }
@@ -246,5 +341,56 @@ mod tests {
         assert_eq!(t.meta.protocol, "v1");
         assert!(t.meta.names_utf8);
         let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn utf8_alias_cannot_hide_invalid_primary_or_conflicting_names() {
+        let mut files = FileList::default();
+        files.validate_name(&BTreeMap::from([
+            (b"name".to_vec(), Value::Bytes(vec![0xff])),
+            (b"name.utf-8".to_vec(), Value::Bytes(b"Test".to_vec())),
+        ]));
+        assert!(files.invalid_encoding);
+
+        let mut files = FileList::default();
+        for (index, original) in [&[0xff][..], &b"Alt"[..]].into_iter().enumerate() {
+            files.push(
+                index + 1,
+                &Value::Dict(BTreeMap::from([
+                    (b"length".to_vec(), Value::Int(123)),
+                    (
+                        b"path".to_vec(),
+                        Value::List(vec![Value::Bytes(original.to_vec())]),
+                    ),
+                    (
+                        b"path.utf-8".to_vec(),
+                        Value::List(vec![Value::Bytes(b"File.mkv".to_vec())]),
+                    ),
+                ])),
+                None,
+            );
+        }
+        assert!(files.invalid_encoding);
+        assert_eq!(files.entries.len(), 2);
+        assert!(
+            files
+                .issues
+                .iter()
+                .any(|i| i.code == "torrent-name-conflict")
+        );
+        assert!(
+            files
+                .issues
+                .iter()
+                .any(|i| i.code == "torrent-duplicate-path")
+        );
+        files.push(
+            3,
+            &Value::Dict(BTreeMap::from([(b"length".to_vec(), Value::Int(10))])),
+            None,
+        );
+        assert_eq!(files.issues.last().unwrap().code, "torrent-entry");
+        assert_eq!(files.size, 256);
+        assert_eq!(files.entries.len(), 2);
     }
 }

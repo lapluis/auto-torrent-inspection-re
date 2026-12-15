@@ -59,6 +59,8 @@ pub struct TorrentMeta {
     pub protocol: String,
     pub paths_sorted: bool,
     pub names_utf8: bool,
+    #[serde(skip)]
+    pub(crate) announce: String,
     pub announce_matches_first_tracker: bool,
     pub piece_hashes_valid: bool,
 }
@@ -113,6 +115,10 @@ pub struct AssSummary {
     #[serde(skip)]
     pub(crate) used_styles: std::collections::BTreeSet<String>,
     pub unused_fonts: Vec<String>,
+    #[serde(skip)]
+    pub(crate) glyphs: std::collections::BTreeMap<String, std::collections::BTreeSet<char>>,
+    #[serde(skip)]
+    pub(crate) font_files: Vec<crate::font::FontMember>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -123,6 +129,7 @@ pub struct Report {
     pub files: Vec<FileEntry>,
     pub issues: Vec<Issue>,
     pub duplicate_candidates: usize,
+    pub crc_failures: usize,
     pub duplicates: Vec<DuplicateGroup>,
     pub ass: AssSummary,
 }
@@ -156,6 +163,7 @@ impl Report {
             files: &'a [FileEntry],
             issues: &'a [Issue],
             duplicate_candidates: usize,
+            crc_failures: usize,
             duplicates: &'a [DuplicateGroup],
             ass: &'a AssSummary,
         }
@@ -171,6 +179,7 @@ impl Report {
             files: &self.files,
             issues: &self.issues,
             duplicate_candidates: self.duplicate_candidates,
+            crc_failures: self.crc_failures,
             duplicates: &self.duplicates,
             ass: &self.ass,
         };
@@ -237,7 +246,13 @@ impl fmt::Display for Report {
                 )?;
             }
         }
-        if self.duplicate_candidates > 0 && self.duplicates.is_empty() {
+        if self.crc_failures > 0 {
+            writeln!(
+                f,
+                "重复文件检查未完成，{} 个文件未能读取 CRC32",
+                self.crc_failures
+            )?;
+        } else if self.duplicate_candidates > 0 && self.duplicates.is_empty() {
             writeln!(
                 f,
                 "\n重复文件检查: {} 组候选经 CRC32 校验后均不重复",

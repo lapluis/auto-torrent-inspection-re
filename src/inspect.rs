@@ -1,19 +1,21 @@
 mod audio;
 mod checks;
+mod covers;
+mod cue;
 mod duplicates;
+mod streams;
 
 use crate::{
     ass,
     config::RuleSet,
     encoding::text_encoding_info,
-    model::{AssSummary, FileEntry, Issue, Report, Severity},
+    model::{FileEntry, Issue, Report, Severity},
     torrent,
 };
-use audio::{check_cue, check_flac, check_log};
+use audio::{Albums, check_log};
 use checks::{
-    base_file_checks, check_ass_summary, check_font_package, check_image, check_signature,
-    check_torrent_rules, check_trackers, validate_directory_names, validate_tree_directories,
-    validate_virtual,
+    check_font_package, check_image, check_signature, check_torrent_rules, check_trackers,
+    merge_subtitles, validate_paths,
 };
 use duplicates::duplicates_by_size;
 use std::{
@@ -160,6 +162,7 @@ fn inspect_torrent(
         kind: "torrent".into(),
         torrent: Some(t.meta),
         files: t.files,
+        issues: t.issues,
         ..Default::default()
     };
     if t.single_file {
@@ -170,9 +173,12 @@ fn inspect_torrent(
             "原版 ATI 不支持单文件模式；Rust 版仍展示其元数据",
         ));
     }
-    validate_virtual(&mut r, rules);
-    let torrent_name = r.torrent.as_ref().map(|meta| meta.name.clone()).unwrap();
-    validate_tree_directories(&mut r, &torrent_name, rules);
+    let torrent_name = r.torrent.as_ref().unwrap().name.clone();
+    validate_paths(
+        &mut r,
+        if t.single_file { "" } else { &torrent_name },
+        rules,
+    );
     check_torrent_rules(&mut r, path, rules);
     check_trackers(&mut r, rules);
     crate::layout::check(path, &mut r, rules);
@@ -222,7 +228,7 @@ fn inspect_dir(
         ..Default::default()
     };
     control.report(InspectStage::CheckingFiles, 0, Some(total));
-    for (index, p) in paths.into_iter().enumerate() {
+    for (index, p) in paths.iter().enumerate() {
         control.check()?;
         let rel = p
             .strip_prefix(path)
@@ -233,23 +239,66 @@ fn inspect_dir(
             .metadata()
             .map_err(|error| InspectError::Failed(error.to_string()))?
             .len();
-        let mut entry = FileEntry {
-            path: rel.clone(),
+        r.files.push(FileEntry {
+            path: rel,
             size,
-            details: Vec::new(),
-            audio: None,
-        };
-        base_file_checks(&p, &rel, size, &mut r.issues, rules);
-        if deep && size > 0 {
-            deep_file_checks(&p, &rel, &mut entry, &mut r.issues, &mut r.ass, rules);
+            ..Default::default()
+        });
+        if !deep {
+            control.report(InspectStage::CheckingFiles, index + 1, Some(total));
         }
-        r.files.push(entry);
-        control.report(InspectStage::CheckingFiles, index + 1, Some(total));
+    }
+    let root_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_default();
+    let mut disc_index = None;
+    if deep {
+        let mut state = DeepState {
+            albums: Albums::default(),
+            subtitles: Default::default(),
+            media: crate::media::Inspector::new(rules),
+        };
+        // Resolve all CUE associations before classifying individual tracks.
+        let mut done = 0;
+        // Parse subtitles before opening font packages so each font needs
+        // to be decompressed only once for both its names and Unicode map.
+        for first_pass in [true, false] {
+            for (p, entry) in paths.iter().zip(&mut r.files) {
+                if matches!(ext(p).as_str(), "cue" | "ass") != first_pass {
+                    continue;
+                }
+                control.check()?;
+                let rel = entry.path.clone();
+                if entry.size > 0 {
+                    deep_file_checks(p, &rel, entry, &mut r.issues, &mut state, rules);
+                } else if ext(p) == "cue" {
+                    state
+                        .albums
+                        .uncertain
+                        .insert(crate::naming::split(&rel).0.to_owned());
+                }
+                done += 1;
+                control.report(InspectStage::CheckingFiles, done, Some(total));
+            }
+        }
+        state.media.finish(&root_name, &mut r.issues, rules);
+        state.albums.covers.finish(&mut r.issues);
+        disc_index = Some(crate::layout::DiscIndex {
+            whole: state.albums.sheets.into_keys().collect(),
+            uncertain: state.albums.uncertain,
+        });
+        for (scope, part) in state.subtitles {
+            merge_subtitles(&mut r, &scope, part);
+        }
     }
     control.check()?;
-    validate_directory_names(path, &mut r, rules);
-    crate::layout::check(path, &mut r, rules);
-    check_ass_summary(&mut r);
+    validate_paths(&mut r, &root_name, rules);
+    if let Some(index) = disc_index {
+        crate::layout::check_with_index(&mut r, rules, &index);
+    } else {
+        crate::layout::check(path, &mut r, rules);
+    }
     duplicates_by_size(&mut r, deep, control)?;
     Ok(r)
 }
@@ -260,54 +309,106 @@ fn ext(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+struct DeepState {
+    media: crate::media::Inspector,
+    albums: Albums,
+    subtitles: std::collections::BTreeMap<String, Report>,
+}
+
 fn deep_file_checks(
     p: &Path,
     rel: &str,
     entry: &mut FileEntry,
     issues: &mut Vec<Issue>,
-    ass_summary: &mut AssSummary,
+    state: &mut DeepState,
     rules: &RuleSet,
 ) {
     let e = ext(p);
     match e.as_str() {
-        "cue" => check_cue(p, rel, entry, issues),
-        "flac" => check_flac(p, rel, entry, issues, rules),
+        "cue" => state.albums.add_cue(p, rel, entry, issues),
+        "flac" | "wv" | "m4a" | "mp3" => state.albums.check_audio(p, rel, entry, issues, rules),
         "png" | "jpg" | "jpeg" | "webp" => check_image(p, entry, issues, rel, rules),
         "log" => check_log(p, rel, entry, issues),
         "ass" => {
-            if let Ok(bytes) = fs::read(p) {
+            let part = state
+                .subtitles
+                .entry(crate::naming::subtitle_scope(rel).to_owned())
+                .or_default();
+            let parsed = fs::read(p).map_err(|e| e.to_string()).and_then(|bytes| {
                 entry.details.push(text_encoding_info(&bytes));
-            }
-            if let Err(err) = ass::inspect(p, rel, ass_summary, issues) {
-                issues.push(Issue::new(Severity::Warning, "ass-read", rel, err))
+                ass::inspect_bytes(&bytes, rel, &mut part.ass, &mut part.issues)
+            });
+            if let Err(err) = parsed {
+                part.issues
+                    .push(Issue::new(Severity::Error, "ass-read", rel, err));
             }
         }
-        "7z" | "zip"
-            if rel.rsplit('/').next().is_some_and(|name| {
-                name.to_ascii_lowercase().contains("[fonts]")
-                    || name.to_ascii_lowercase().contains("font")
-            }) =>
-        {
+        "7z" | "zip" if crate::naming::is_font_package(rel) => {
+            let part = state
+                .subtitles
+                .entry(crate::naming::split(rel).0.to_owned())
+                .or_default();
             check_font_package(
                 p,
                 rel,
-                ass_summary,
-                issues,
+                &mut part.ass,
+                &mut part.issues,
                 rules.config.limits.max_font_mib * 1024 * 1024,
-            )
+            );
         }
-        "mkv" | "mka" => match crate::media::inspect(p, rel, rules) {
-            Ok((details, media_issues)) => {
-                entry.details.extend(details);
-                issues.extend(media_issues);
-            }
-            Err(error) => issues.push(Issue::new(
+        "7z" if crate::naming::in_area(rel, "Scans") => match crate::font::inspect_artbook(p) {
+            Ok(items) if !items.is_empty() => issues.push(Issue::new(
                 Severity::Error,
-                "matroska-read",
+                "scan-archive-layout",
                 rel,
-                format!("无法解析 Matroska 元数据: {error}"),
+                items.join("，"),
             )),
+            Err(err) => issues.push(Issue::new(
+                Severity::Warning,
+                "scan-archive-read",
+                rel,
+                format!("无法核对图册 7Z 的目录和压缩方式。{err}"),
+            )),
+            _ => {}
         },
+        "mkv" | "mka" | "mp4" => {
+            if e == "mp4" {
+                match check_signature(p) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        issues.push(Issue::new(
+                            Severity::Error,
+                            "invalid-signature",
+                            rel,
+                            "MP4 扩展名与文件签名不匹配",
+                        ));
+                        return;
+                    }
+                    Err(err) => {
+                        issues.push(Issue::new(Severity::Error, "file-read", rel, err));
+                        return;
+                    }
+                }
+            }
+            match state.media.inspect(p, rel, rules) {
+                Ok((details, media_issues)) => {
+                    entry.details.extend(details);
+                    issues.extend(media_issues);
+                }
+                Err(error) if e == "mp4" => issues.push(Issue::new(
+                    Severity::Error,
+                    "mp4-read",
+                    rel,
+                    format!("无法解析 MP4 元数据。{error}"),
+                )),
+                Err(error) => issues.push(Issue::new(
+                    Severity::Error,
+                    "matroska-read",
+                    rel,
+                    format!("无法解析 Matroska 元数据: {error}"),
+                )),
+            }
+        }
         _ => match check_signature(p) {
             Ok(false) => issues.push(Issue::new(
                 Severity::Error,
@@ -315,7 +416,7 @@ fn deep_file_checks(
                 rel,
                 "扩展名与文件签名不匹配",
             )),
-            Err(e) => issues.push(Issue::new(Severity::Warning, "file-read", rel, e)),
+            Err(e) => issues.push(Issue::new(Severity::Error, "file-read", rel, e)),
             _ => {}
         },
     }
@@ -341,10 +442,11 @@ pub fn compare_torrents(old: &Path, new: &Path) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::audio::{flac_tag_keys, has_cue_for_audio, parse_cue_index};
-    use super::checks::naming_looks_valid;
+    use super::checks::{base_file_checks, naming_looks_valid};
+    use super::cue::parse_cue_index;
     use super::*;
     use crate::model::TorrentMeta;
+    use crate::naming::validate_tree as validate_tree_directories;
     use std::collections::BTreeSet;
 
     fn rules() -> RuleSet {
@@ -370,14 +472,14 @@ mod tests {
         let rules = RuleSet::from_toml(
             r#"
 [limits]
-max_path_chars = 3
+max_path_chars = 6
 "#,
         )
         .unwrap();
         let mut issues = Vec::new();
-        base_file_checks(Path::new("abcd"), "abcd", 1, &mut issues, &rules);
+        base_file_checks("", "abcd", 1, &mut issues, &rules);
         assert_eq!(issues[0].code, "path-too-long");
-        assert!(issues[0].message.contains('3'));
+        assert!(issues[0].message.contains('6'));
     }
 
     #[test]
@@ -532,18 +634,6 @@ max_path_chars = 3
         assert_eq!(parse_cue_index("00:00:75"), None);
     }
 
-    #[test]
-    fn flac_comment_keys_are_extracted_safely() {
-        let mut block = Vec::new();
-        block.extend_from_slice(&3u32.to_le_bytes());
-        block.extend_from_slice(b"ATI");
-        block.extend_from_slice(&1u32.to_le_bytes());
-        block.extend_from_slice(&10u32.to_le_bytes());
-        block.extend_from_slice(b"TITLE=Test");
-        assert_eq!(flac_tag_keys(&block), ["TITLE"]);
-        assert!(flac_tag_keys(&block[..5]).is_empty());
-    }
-
     fn temporary_directory(label: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -623,16 +713,17 @@ max_path_chars = 3
         fs::write(&audio_b, []).unwrap();
         fs::write(
             &cue,
-            b"\xef\xbb\xbfFILE \"Disc A.flac\" WAVE\r\n  TRACK 01 AUDIO\r\n    INDEX 01 00:00:00\r\n",
+            b"\xef\xbb\xbfFILE \"Disc A.flac\" WAVE\r\n  TRACK 01 AUDIO\r\n    TITLE \"Title\"\r\n    INDEX 01 00:00:00\r\n",
         )
         .unwrap();
 
-        assert!(has_cue_for_audio(&audio_a));
-        assert!(!has_cue_for_audio(&audio_b));
         let mut entry = FileEntry::default();
         let mut issues = Vec::new();
-        check_cue(&cue, "Disc A.cue", &mut entry, &mut issues);
-        assert!(issues.iter().all(|issue| issue.code != "cue-audio-layout"));
+        let mut albums = Albums::default();
+        albums.add_cue(&cue, "CDs/Album/Disc A.cue", &mut entry, &mut issues);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert!(albums.sheets.contains_key("cds/album/disc a.flac"));
+        assert!(!albums.sheets.contains_key("cds/album/disc b.flac"));
 
         fs::remove_dir_all(directory).unwrap();
     }
@@ -658,6 +749,7 @@ max_path_chars = 3
             (comment.len() & 0xff) as u8,
         ]);
         data.extend_from_slice(&comment);
+        data.extend([0xff, 0xf8]);
         data
     }
 
@@ -670,7 +762,8 @@ max_path_chars = 3
 
         let mut entry = FileEntry::default();
         let mut issues = Vec::new();
-        check_flac(&audio, "CDs/Album.flac", &mut entry, &mut issues, &rules);
+        let mut albums = Albums::default();
+        albums.check_audio(&audio, "CDs/Album.flac", &mut entry, &mut issues, &rules);
         assert!(issues.iter().all(|issue| issue.code != "cd-image-metadata"));
         assert!(!entry.audio.unwrap().whole_track);
 
@@ -681,7 +774,13 @@ max_path_chars = 3
         .unwrap();
         let mut entry = FileEntry::default();
         let mut issues = Vec::new();
-        check_flac(&audio, "CDs/Album.flac", &mut entry, &mut issues, &rules);
+        albums.add_cue(
+            &directory.join("Album.cue"),
+            "CDs/Album.cue",
+            &mut FileEntry::default(),
+            &mut issues,
+        );
+        albums.check_audio(&audio, "CDs/Album.flac", &mut entry, &mut issues, &rules);
         assert!(issues.iter().any(|issue| issue.code == "cd-image-metadata"));
         assert!(entry.audio.unwrap().whole_track);
 

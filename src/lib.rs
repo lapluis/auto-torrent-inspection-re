@@ -11,6 +11,7 @@ pub mod inspect;
 pub mod layout;
 pub mod media;
 pub mod model;
+mod naming;
 pub mod parity;
 pub mod torrent;
 mod torrent_diff;

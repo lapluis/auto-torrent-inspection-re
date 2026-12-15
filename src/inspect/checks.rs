@@ -6,7 +6,7 @@ use crate::{
     model::{AssSummary, FileEntry, Issue, Report, Severity},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -70,9 +70,16 @@ pub(super) fn check_torrent_rules(r: &mut Report, path: &Path, rules: &RuleSet) 
             ),
         ));
     }
-    if !t.announce_matches_first_tracker {
+    if !t.announce.is_empty() && !rules.config.torrent.trackers.contains(&t.announce) {
         pending.push(Issue::new(
             Severity::Error,
+            "torrent-announce-extra",
+            r.input.clone(),
+            "announce 含有制种模板以外的 Tracker 地址",
+        ));
+    } else if !t.announce_matches_first_tracker {
+        pending.push(Issue::new(
+            Severity::Warning,
             "torrent-announce",
             r.input.clone(),
             "announce 与 announce-list 的首个 Tracker 不一致",
@@ -111,31 +118,42 @@ pub(super) fn check_trackers(r: &mut Report, rules: &RuleSet) {
         .map(|tracker| vec![tracker.clone()])
         .collect::<Vec<_>>();
     if t.trackers != expected {
-        r.issues.push(Issue::new(
-            Severity::Error,
-            "tracker-list",
-            r.input.clone(),
-            "Tracker 列表与现行制种规范不一致",
-        ));
+        let mut actual = t.trackers.iter().flatten().collect::<Vec<_>>();
+        let mut configured = expected.iter().flatten().collect::<Vec<_>>();
+        actual.sort_unstable();
+        configured.sort_unstable();
+        if actual == configured {
+            r.issues.push(Issue::new(
+                Severity::Warning,
+                "tracker-order",
+                r.input.clone(),
+                "Tracker 地址齐全，顺序或分层与制种模板不同，请复核",
+            ));
+        } else {
+            r.issues.push(Issue::new(
+                Severity::Error,
+                "tracker-list",
+                r.input.clone(),
+                "Tracker 地址存在缺项、多项或重复项",
+            ));
+        }
     }
 }
 
 fn unexpected_char(s: &str) -> bool {
     s.chars().any(|c| {
-        matches!(
-            c,
-            '\u{3099}' | '\u{309a}' | '\u{200b}' | '\u{0300}'..='\u{036f}'
-        )
+        c.is_control()
+            || matches!(c,
+        '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\u{3099}' | '\u{309a}' |
+        '\u{200b}'..='\u{200f}'|'\u{feff}'|'\u{0300}'..='\u{036f}')
     })
 }
 
-fn in_area(rel: &str, name: &str) -> bool {
-    rel == name || rel.starts_with(&format!("{name}/")) || rel.contains(&format!("/{name}/"))
-}
+use crate::naming::{in_area, validate_tree as validate_tree_directories};
 
 pub(super) fn naming_looks_valid(rel: &str, rules: &RuleSet) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
-    if name == "readme about WebP.txt" {
+    if name == "readme about WebP.txt" && !in_area(rel, "CDs") {
         return true;
     }
     let e = Path::new(name)
@@ -165,38 +183,47 @@ pub(super) fn naming_looks_valid(rel: &str, rules: &RuleSet) -> bool {
 }
 
 pub(super) fn base_file_checks(
-    _p: &Path,
+    root_name: &str,
     rel: &str,
     size: u64,
     issues: &mut Vec<Issue>,
     rules: &RuleSet,
 ) {
-    if rel.chars().count() > rules.config.limits.max_path_chars {
+    // The ATI guide measures from a drive root even for a torrent, not from
+    // the user's arbitrary download directory. Windows counts UTF-16 units.
+    let length = 3
+        + rel.encode_utf16().count()
+        + if root_name.is_empty() {
+            0
+        } else {
+            root_name.encode_utf16().count() + 1
+        };
+    if length > rules.config.limits.max_path_chars {
         issues.push(Issue::new(
             Severity::Error,
             "path-too-long",
             rel,
             format!(
-                "路径超过配置限制 {} 字符",
+                "从盘根计算的路径长 {length} 个 UTF-16 单元，超过限制 {}",
                 rules.config.limits.max_path_chars
             ),
         ));
-        return;
     }
     if unexpected_char(rel) {
         issues.push(Issue::new(
             Severity::Error,
             "unexpected-character",
             rel,
-            "路径含组合字符或零宽字符",
+            "路径含组合字符、零宽字符或 Windows 不支持的字符",
         ));
-        return;
     }
     if size == 0 {
         issues.push(Issue::new(Severity::Error, "empty-file", rel, "空文件"));
-        return;
     }
-    if !naming_looks_valid(rel, rules) {
+    let has_specific_rule = crate::layout::forbidden_cd_file(rel, rules)
+        || (in_area(rel, "CDs") && rel.to_ascii_lowercase().ends_with(".txt"))
+        || (in_area(rel, "Scans") && rel.to_ascii_lowercase().ends_with(".jpeg"));
+    if !has_specific_rule && !naming_looks_valid(rel, rules) {
         issues.push(Issue::new(
             Severity::Warning,
             "invalid-name",
@@ -206,126 +233,25 @@ pub(super) fn base_file_checks(
     }
 }
 
-pub(super) fn validate_virtual(r: &mut Report, rules: &RuleSet) {
-    let items = r.files.clone();
-    for f in items {
-        base_file_checks(Path::new(&f.path), &f.path, f.size, &mut r.issues, rules)
-    }
-}
-
-pub(super) fn validate_tree_directories(r: &mut Report, root_name: &str, rules: &RuleSet) {
-    let is_series = r.files.iter().all(|file| file.path.contains('/'));
-    if is_series && !rules.series_name().is_match(root_name) {
+pub(super) fn validate_paths(r: &mut Report, root: &str, rules: &RuleSet) {
+    if unexpected_char(root) {
         r.issues.push(Issue::new(
-            Severity::Warning,
-            "invalid-series-name",
-            root_name,
-            "系列目录名不符合原版 ATI 规则",
+            Severity::Error,
+            "unexpected-character",
+            root,
+            "项目目录名含组合字符、零宽字符或 Windows 不支持的字符",
         ));
     }
-
-    check_season_profiles(r, root_name, is_series, rules);
-    let mut seasons = BTreeSet::new();
-    let mut subdirectories = BTreeSet::new();
-    for file in &r.files {
-        let mut parts = file.path.split('/');
-        let Some(first) = parts.next() else { continue };
-        if is_series {
-            seasons.insert(first.to_owned());
-            if let Some(second) = parts.next()
-                && parts.next().is_some()
-            {
-                subdirectories.insert((first.to_owned(), second.to_owned()));
-            }
-        } else if file.path.matches('/').count() >= 1 {
-            subdirectories.insert((root_name.to_owned(), first.to_owned()));
-        }
+    for f in &r.files {
+        base_file_checks(root, &f.path, f.size, &mut r.issues, rules);
     }
-    if !is_series {
-        seasons.insert(root_name.to_owned());
+    if !root.is_empty() {
+        validate_tree_directories(r, root, rules);
     }
-    for season in seasons {
-        if !rules.season_name().is_match(&season) {
-            r.issues.push(Issue::new(
-                Severity::Warning,
-                "invalid-season-name",
-                season,
-                "季度目录名不符合原版 ATI 规则",
-            ));
-        }
-    }
-    for (season, directory) in subdirectories {
-        if !rules
-            .config
-            .naming
-            .allowed_subdirectories
-            .iter()
-            .any(|allowed| allowed == &directory)
-        {
-            r.issues.push(Issue::new(
-                Severity::Warning,
-                "invalid-directory-name",
-                format!("{season}/{directory}"),
-                "子目录名不符合原版 ATI 规则",
-            ));
-        }
-    }
-}
-
-// Compare only direct children of each season. Extras and album videos have
-// independent profiles, and sidecars repeat the video name.
-fn check_season_profiles(r: &mut Report, root: &str, is_series: bool, rules: &RuleSet) {
-    let mut mismatches = BTreeMap::new();
-    for file in &r.files {
-        let (season, name) = match (is_series, file.path.split_once('/')) {
-            (false, None) => (root, file.path.as_str()),
-            (true, Some((season, name))) if !name.contains('/') => (season, name),
-            _ => continue,
-        };
-        if !name.ends_with(".mkv") && !name.ends_with(".mp4") {
-            continue;
-        }
-        let Some(declared) = rules
-            .season_name()
-            .captures(season)
-            .and_then(|c| c.name("ati_profile"))
-        else {
-            continue;
-        };
-        let Some(actual) = rules
-            .normal_file_name()
-            .captures(name)
-            .and_then(|c| c.name("ati_profile"))
-        else {
-            continue;
-        };
-        if declared.as_str() != actual.as_str() {
-            let key = (season, declared.as_str(), actual.as_str());
-            let (count, _) = mismatches.entry(key).or_insert((0usize, name));
-            *count += 1;
-        }
-    }
-    for ((season, declared, actual), (count, example)) in mismatches {
-        r.issues.push(Issue::new(
-            Severity::Error, "season-profile-mismatch", season,
-            format!("项目标题标记为 [{declared}]，但 {count} 个正片文件名标记为 [{actual}]，例如 {example}"),
-        ));
-    }
-}
-
-pub(super) fn validate_directory_names(root: &Path, r: &mut Report, rules: &RuleSet) {
-    let root_name = root
-        .file_name()
-        .map(|x| x.to_string_lossy())
-        .unwrap_or_default();
-    validate_tree_directories(r, &root_name, rules);
 }
 
 fn signatures(e: &str) -> Option<&'static [(&'static [u8], u64)]> {
     match e {
-        "mp3" => Some(&[(b"ID3", 0)]),
-        "flac" => Some(&[(b"fLaC", 0)]),
-        "m4a" => Some(&[(b"ftypM4A ", 4)]),
         "aac" => Some(&[(&[0xff, 0xf1], 0)]),
         "tak" => Some(&[(b"tBaK", 0)]),
         "txt" => Some(&[(&[0xef, 0xbb, 0xbf], 0)]),
@@ -367,9 +293,30 @@ pub(super) fn check_font_package(
     issues: &mut Vec<Issue>,
     limit: u64,
 ) {
-    match font::inspect_with_limit(path, limit) {
+    match font::inspect_with_limit(path, limit, &summary.glyphs) {
         Ok(package) => {
             summary.packaged_fonts.extend(package.names);
+            summary.font_files.extend(package.members);
+            if package.stored {
+                issues.push(Issue::new(
+                    Severity::Warning,
+                    "font-compression",
+                    rel,
+                    "字体包使用了仅存储模式，规范要求至少使用标准压缩",
+                ));
+            }
+            if !package.extra_files.is_empty() {
+                issues.push(Issue::new(
+                    Severity::Warning,
+                    "font-package-extra",
+                    rel,
+                    format!(
+                        "字体包含 {} 项非字体文件，例如 {}",
+                        package.extra_files.len(),
+                        package.extra_files[0]
+                    ),
+                ));
+            }
             if !package.errors.is_empty() {
                 issues.push(Issue::new(
                     Severity::Error,
@@ -413,6 +360,23 @@ pub(super) fn check_image(
     rel: &str,
     rules: &RuleSet,
 ) {
+    let extension = ext(p);
+    match check_signature(p) {
+        Ok(true) => {}
+        Ok(false) => {
+            issues.push(Issue::new(
+                Severity::Error,
+                "invalid-signature",
+                rel,
+                "实际图片格式与扩展名不一致",
+            ));
+            return;
+        }
+        Err(e) => {
+            issues.push(Issue::new(Severity::Error, "file-read", rel, e));
+            return;
+        }
+    }
     match imagesize::size(p) {
         Ok(size) => {
             let bit_depth = if ext(p) == "png" {
@@ -463,29 +427,8 @@ pub(super) fn check_image(
                     format!("WEBP 最长边不得超过 {webp_max} 像素"),
                 ));
             }
-            if rel.ends_with("/Cover.jpg") || rel == "Cover.jpg" {
-                let short = size.width.min(size.height);
-                if short < rules.config.limits.cover_short_edge_min {
-                    issues.push(Issue::new(
-                        Severity::Error,
-                        "cd-cover-resolution",
-                        rel,
-                        format!(
-                            "封面图短边仅 {short} 像素，不得小于 {}",
-                            rules.config.limits.cover_short_edge_min
-                        ),
-                    ));
-                } else if short > rules.config.limits.cover_short_edge_warn_max {
-                    issues.push(Issue::new(
-                        Severity::Warning,
-                        "cd-cover-resolution",
-                        rel,
-                        format!(
-                            "封面图短边为 {short} 像素，一般不应超过 {}",
-                            rules.config.limits.cover_short_edge_warn_max
-                        ),
-                    ));
-                }
+            if crate::layout::is_cover(rel) && matches!(extension.as_str(), "jpg" | "jpeg") {
+                super::covers::external(p, rel, size.width, size.height, issues, rules);
             }
         }
         Err(_) => issues.push(Issue::new(
@@ -502,7 +445,7 @@ pub(super) fn check_ass_summary(r: &mut Report) {
         if style.eq_ignore_ascii_case("Default") {
             continue;
         }
-        let message = format!("全项目未使用的Style: {style}");
+        let message = format!("本季度未使用的 Style {style}");
         r.ass.style_warnings.push(message.clone());
         r.issues.push(Issue::new(
             Severity::Info,
@@ -532,6 +475,7 @@ pub(super) fn check_ass_summary(r: &mut Report) {
             .iter()
             .map(|name| name.trim().to_lowercase())
             .collect::<BTreeSet<_>>();
+        check_font_members(r, &used);
         let unmatched = used.difference(&packaged).cloned().collect::<Vec<_>>();
         if r.issues
             .iter()
@@ -541,6 +485,9 @@ pub(super) fn check_ass_summary(r: &mut Report) {
             return;
         }
         r.ass.missing_fonts = unmatched;
+        if packaged.is_empty() {
+            return;
+        } // An empty or absent package has its own finding.
         for name in &r.ass.missing_fonts {
             r.issues.push(Issue::new(
                 Severity::Error,
@@ -550,6 +497,85 @@ pub(super) fn check_ass_summary(r: &mut Report) {
             ));
         }
     }
+}
+
+fn check_font_members(r: &mut Report, used: &BTreeSet<String>) {
+    let incomplete = r.issues.iter().any(|i| {
+        matches!(
+            i.code,
+            "font-package-read" | "ass-read" | "ass-invalid" | "ass-style"
+        )
+    });
+    let mut seen = std::collections::BTreeMap::new();
+    let mut missing = r.ass.glyphs.clone();
+    for file in &r.ass.font_files {
+        if let Some(first) = seen.insert(file.hash, &file.name) {
+            r.issues.push(Issue::new(
+                Severity::Warning,
+                "font-duplicate",
+                "Fonts",
+                format!("字体文件 {} 与 {first} 内容相同", file.name),
+            ));
+            continue;
+        }
+        if !incomplete && used.is_disjoint(&file.aliases) {
+            r.ass.unused_fonts.push(file.name.clone());
+            r.issues.push(Issue::new(
+                Severity::Warning,
+                "font-unused",
+                "Fonts",
+                format!("未发现有效字幕文字使用字体文件 {}，请复核", file.name),
+            ));
+        }
+        for (name, glyphs) in &file.covered {
+            if let Some(needed) = missing.get_mut(name) {
+                needed.retain(|c| !glyphs.contains(c));
+            }
+        }
+    }
+    if !incomplete {
+        for (name, chars) in missing {
+            if !chars.is_empty()
+                && r.ass
+                    .font_files
+                    .iter()
+                    .any(|m| m.covered.contains_key(&name))
+            {
+                let examples = chars
+                    .iter()
+                    .take(8)
+                    .map(|c| format!("U+{:04X}", *c as u32))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                r.issues.push(Issue::new(Severity::Warning,"font-glyph-review","Fonts",
+                    format!("字体 {name} 的 Unicode 字符表未覆盖 {} 个所用字符，例如 {examples}，请复核渲染",chars.len())));
+            }
+        }
+    }
+}
+
+pub(super) fn merge_subtitles(report: &mut Report, scope: &str, mut part: Report) {
+    check_ass_summary(&mut part);
+    for mut issue in part.issues {
+        if matches!(issue.path.as_str(), "ASS" | "Fonts") && !scope.is_empty() {
+            issue.path = scope.into();
+        }
+        report.issues.push(issue);
+    }
+    let dest = &mut report.ass;
+    let src = part.ass;
+    fn merge(dest: &mut Vec<String>, items: Vec<String>) {
+        dest.extend(items);
+        dest.sort();
+        dest.dedup();
+    }
+    merge(&mut dest.used_fonts, src.used_fonts);
+    merge(&mut dest.packaged_fonts, src.packaged_fonts);
+    merge(&mut dest.missing_fonts, src.missing_fonts);
+    merge(&mut dest.unverified_fonts, src.unverified_fonts);
+    merge(&mut dest.unused_fonts, src.unused_fonts);
+    merge(&mut dest.style_warnings, src.style_warnings);
+    merge(&mut dest.unexpected_tags, src.unexpected_tags);
 }
 
 #[cfg(test)]

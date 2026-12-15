@@ -1,9 +1,10 @@
 //! Pure presentation, filtering, sorting, color, and column layout helpers for the desktop UI.
 use crate::{
     inspect::{InspectProgress, InspectStage},
-    model::{FileEntry, Issue, Report, Severity},
+    model::{Issue, Report, Severity},
     util::human_size,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum SeverityFilter {
@@ -83,22 +84,64 @@ pub(super) fn build_rows(
     let folded_query = query.trim().to_lowercase();
     let mut rows = Vec::new();
 
-    if show_all {
-        for file in report
-            .files
-            .iter()
-            .filter(|file| category_matches(&file.path, category))
+    let files = report
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f))
+        .collect::<BTreeMap<_, _>>();
+    let dirs = top_directories(report);
+    let matches_category = |path: &str| category == "全部" || category_for(path, &dirs) == category;
+    let mut issues_by_file: BTreeMap<&str, Vec<&Issue>> = BTreeMap::new();
+    for issue in &report.issues {
+        if (!show_all && issue.severity == Severity::Info)
+            || !severity_filter.matches(Some(issue.severity))
+            || !matches_category(&issue.path)
         {
-            let issue = worst_issue(report, &file.path);
+            continue;
+        }
+        let file = files.get(issue.path.as_str());
+        if show_all && file.is_some() {
+            issues_by_file.entry(&issue.path).or_default().push(issue);
+            continue;
+        }
+        // A folder, a collection of files, or the torrent itself can be the
+        // subject of a diagnostic. Preserve those rows in both display modes.
+        if !row_matches_query(&folded_query, &issue.path, &issue.message) {
+            continue;
+        }
+        let (path, name) = split_path(&issue.path);
+        rows.push(RowItem {
+            path: path.to_owned(),
+            name: name.to_owned(),
+            result: issue.message.clone(),
+            size_text: file.map(|f| human_size(f.size)).unwrap_or_default(),
+            size_bytes: file.map_or(0, |f| f.size),
+            full_path: issue.path.clone(),
+            severity: Some(issue.severity),
+            issue_code: Some(issue.code),
+        });
+    }
+    if show_all {
+        for file in report.files.iter().filter(|f| matches_category(&f.path)) {
+            let issues = issues_by_file
+                .get(file.path.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            let issue = issues.iter().max_by_key(|i| i.severity);
             let severity = issue.map(|i| i.severity);
             if !severity_filter.matches(severity) {
                 continue;
             }
-            let (path, name) = split_path(&file.path);
-            let result = file_result(report, file);
+            let result = file
+                .details
+                .iter()
+                .map(String::as_str)
+                .chain(issues.iter().map(|i| i.message.as_str()))
+                .collect::<Vec<_>>()
+                .join("；");
             if !row_matches_query(&folded_query, &file.path, &result) {
                 continue;
             }
+            let (path, name) = split_path(&file.path);
             rows.push(RowItem {
                 path: path.to_owned(),
                 name: name.to_owned(),
@@ -108,37 +151,6 @@ pub(super) fn build_rows(
                 full_path: file.path.clone(),
                 severity,
                 issue_code: issue.map(|i| i.code),
-            });
-        }
-    } else {
-        for issue in report.issues.iter().filter(|issue| {
-            issue.severity != Severity::Info
-                && category_matches(&issue.path, category)
-                && severity_filter.matches(Some(issue.severity))
-        }) {
-            if !row_matches_query(&folded_query, &issue.path, &issue.message) {
-                continue;
-            }
-            let file = report.files.iter().find(|file| file.path == issue.path);
-            let (path, name, size_text, size_bytes) = file.map_or_else(
-                || {
-                    let (path, name) = split_path(&issue.path);
-                    (path, name, String::new(), 0)
-                },
-                |file| {
-                    let (path, name) = split_path(&file.path);
-                    (path, name, human_size(file.size), file.size)
-                },
-            );
-            rows.push(RowItem {
-                path: path.to_owned(),
-                name: name.to_owned(),
-                result: issue.message.clone(),
-                size_text,
-                size_bytes,
-                full_path: issue.path.clone(),
-                severity: Some(issue.severity),
-                issue_code: Some(issue.code),
             });
         }
     }
@@ -190,7 +202,22 @@ pub(super) fn status_summary(
     let errors = report.error_count();
     let warnings = report.warning_count();
     let files = report.files.len();
-    if errors == 0 && warnings == 0 {
+    let has_scope_issues = show_all && {
+        let paths = report
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<BTreeSet<_>>();
+        report
+            .issues
+            .iter()
+            .any(|i| !paths.contains(i.path.as_str()))
+    };
+    if has_scope_issues {
+        format!(
+            "显示 {visible_rows} 行（含汇总）  ·  共 {files} 个文件  ·  错误 {errors}  ·  警告 {warnings}"
+        )
+    } else if errors == 0 && warnings == 0 {
         if filtered {
             format!("状态正常 (All Green)  ·  当前筛选显示 {visible_rows} / 共 {files} 个文件")
         } else if show_all {
@@ -220,26 +247,6 @@ pub(super) fn result_column_widths(client_width: i32, scale_factor: f64) -> [isi
     [path as isize, name as isize, result as isize, size as isize]
 }
 
-pub(super) fn worst_issue<'a>(report: &'a Report, path: &str) -> Option<&'a Issue> {
-    report
-        .issues
-        .iter()
-        .filter(|issue| issue.path == path)
-        .max_by_key(|issue| issue.severity)
-}
-
-pub(super) fn file_result(report: &Report, file: &FileEntry) -> String {
-    let mut parts = file.details.iter().map(String::as_str).collect::<Vec<_>>();
-    parts.extend(
-        report
-            .issues
-            .iter()
-            .filter(|issue| issue.path == file.path)
-            .map(|issue| issue.message.as_str()),
-    );
-    parts.join("; ")
-}
-
 pub(super) fn progress_text(progress: InspectProgress) -> String {
     match progress.stage {
         InspectStage::Enumerating => format!("正在枚举文件… 已发现 {}", progress.current),
@@ -263,27 +270,31 @@ pub(super) fn split_path(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or((".", path))
 }
 
-pub(super) fn category_matches(path: &str, category: &str) -> bool {
-    category == "全部" || path.split('/').next().unwrap_or("root") == category
+fn top_directories(report: &Report) -> BTreeSet<&str> {
+    report
+        .files
+        .iter()
+        .filter_map(|f| f.path.split_once('/').map(|p| p.0))
+        .collect()
+}
+fn category_for<'a>(path: &'a str, dirs: &BTreeSet<&str>) -> &'a str {
+    let first = path.split('/').next().unwrap_or_default();
+    if dirs.contains(first) { first } else { "root" }
 }
 
 pub(super) fn categories(report: &Report) -> Vec<String> {
-    let mut result = vec!["全部".to_owned()];
-    let mut names = report
+    let dirs = top_directories(report);
+    let names = report
         .files
         .iter()
-        .map(|file| {
-            file.path
-                .split_once('/')
-                .map(|parts| parts.0)
-                .unwrap_or("root")
-                .to_owned()
-        })
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    result.extend(names);
-    result
+        .map(|f| f.path.as_str())
+        .chain(report.issues.iter().map(|i| i.path.as_str()))
+        .map(|path| category_for(path, &dirs))
+        .collect::<BTreeSet<_>>();
+    std::iter::once("全部")
+        .chain(names)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn color_ref(rgb: u32) -> u32 {
@@ -330,6 +341,37 @@ pub(super) fn format_copy_row(path: &str, result: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::FileEntry;
+
+    #[test]
+    fn root_and_album_diagnostics_survive_filters_and_show_all() {
+        let mut r = sample_report();
+        r.issues.push(Issue::new(
+            Severity::Error,
+            "cd-format-mismatch",
+            "CDs/Album",
+            "album",
+        ));
+        r.issues.push(Issue::new(
+            Severity::Error,
+            "video-language",
+            "Ep01.mkv",
+            "video",
+        ));
+        r.issues.push(Issue::new(
+            Severity::Warning,
+            "episode-numbering",
+            "SPs",
+            "missing",
+        ));
+        for show in [false, true] {
+            let rows = |cat| build_rows(&r, cat, show, SeverityFilter::All, "", None);
+            assert_eq!(rows("root")[0].full_path, "Ep01.mkv");
+            assert_eq!(rows("CDs").len(), 2);
+            assert_eq!(rows("SPs").len(), 2);
+            assert_eq!(rows("全部").len(), 5);
+        }
+    }
 
     fn sample_report() -> Report {
         Report {

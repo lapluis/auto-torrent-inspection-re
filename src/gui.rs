@@ -998,6 +998,19 @@ impl AtiApp {
     fn show_duplicates(&self) {
         let state = self.state.borrow();
         let Some(report) = &state.report else { return };
+        if report.crc_failures > 0 {
+            nwg::modal_info_message(
+                &self.window,
+                "重复文件检查未完成",
+                &format!(
+                    "{} 个文件未能读取 CRC32，无法排除其他重复文件。",
+                    report.crc_failures
+                ),
+            );
+            if report.duplicates.is_empty() {
+                return;
+            }
+        }
         if report.duplicates.is_empty() {
             nwg::modal_info_message(
                 &self.window,
@@ -1017,7 +1030,7 @@ impl AtiApp {
                     "{} / {}\n{}",
                     human_size(group.size),
                     group.crc32.map_or(
-                        "种子中无法校验内容，仅按大小与扩展名预筛".into(),
+                        "仅按大小与扩展名预筛，未校验内容".into(),
                         |crc| { format!("CRC32 {crc:08X}") }
                     ),
                     group.files.join("\n")
@@ -1025,14 +1038,14 @@ impl AtiApp {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
-        let summary = if report.kind == "torrent" {
+        let summary = if report.duplicates.iter().any(|g| g.crc32.is_none()) {
             format!(
-                "种子不包含文件内容，以下 {} 组只能按大小和扩展名预筛，不能确认内容相同。\n\n{body}",
+                "未读取文件内容，以下 {} 组仅按大小和扩展名预筛，不能确认内容相同。\n\n{body}",
                 report.duplicate_candidates
             )
         } else {
             format!(
-                "{} 组候选中确认 {} 组内容相同。\n\n{body}",
+                "{} 组候选中发现 {} 组 CRC32 相同。\n\n{body}",
                 report.duplicate_candidates,
                 report.duplicates.len()
             )

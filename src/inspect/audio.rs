@@ -1,21 +1,23 @@
 //! Audio-related inspection checks: EAC/XLD logs, CUE sheets, and FLAC streams.
-use super::ext;
+use super::{covers::Covers, cue::Sheet, ext, streams};
 use crate::{
     config::RuleSet,
     eac_log,
     encoding::{decode_text, text_encoding_info},
-    model::{AudioInfo, FileEntry, Issue, Severity},
+    layout::album_directory,
+    model::{FileEntry, Issue, Severity},
+    naming::{in_area, split},
     xld_log,
 };
 use regex::Regex;
-use std::{collections::BTreeSet, fs, path::Path, sync::LazyLock};
+use std::{collections::BTreeMap, fs, path::Path, sync::LazyLock};
 
 pub(super) fn check_log(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
     let bytes = match fs::read(p) {
         Ok(bytes) => bytes,
         Err(error) => {
             issues.push(Issue::new(
-                Severity::Warning,
+                Severity::Error,
                 "log-read",
                 rel,
                 format!("读取失败：{error}"),
@@ -31,6 +33,12 @@ pub(super) fn check_log(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut
         check_eac_log(&text, rel, entry, issues);
     } else {
         entry.details.push("未知日志格式".into());
+        issues.push(Issue::new(
+            Severity::Warning,
+            "log-unverified",
+            rel,
+            "无法识别为 EAC 或 XLD 抓碟日志，未验证签名",
+        ));
     }
 }
 
@@ -42,6 +50,12 @@ fn check_eac_log(text: &str, rel: &str, entry: &mut FileEntry, issues: &mut Vec<
         .count();
     if signed == 0 {
         entry.details.push("EAC 日志（无签名）".into());
+        issues.push(Issue::new(
+            Severity::Warning,
+            "log-unverified",
+            rel,
+            "EAC 日志无签名，无法校验原始性",
+        ));
         return;
     }
     let invalid = results
@@ -64,7 +78,15 @@ fn check_xld_log(text: &str, rel: &str, entry: &mut FileEntry, issues: &mut Vec<
 
     match xld_log::verify(text) {
         Verification::Valid => entry.details.push("XLD 签名有效".into()),
-        Verification::Unsigned => entry.details.push("XLD 日志（无签名）".into()),
+        Verification::Unsigned => {
+            entry.details.push("XLD 日志（无签名）".into());
+            issues.push(Issue::new(
+                Severity::Warning,
+                "log-unverified",
+                rel,
+                "XLD 日志无签名，无法校验原始性",
+            ));
+        }
         Verification::Invalid => {
             entry.details.push("XLD 签名无效".into());
             issues.push(Issue::new(
@@ -77,317 +99,258 @@ fn check_xld_log(text: &str, rel: &str, entry: &mut FileEntry, issues: &mut Vec<
         Verification::UnsupportedVersion => {
             entry.details.push("XLD 签名版本不可信".into());
             issues.push(Issue::new(
-                Severity::Error,
-                "tampered-log",
+                Severity::Warning,
+                "log-unverified",
                 rel,
-                "XLD 日志版本过旧，签名不可信",
+                "XLD 日志版本过旧，无法核实签名",
             ));
         }
     }
 }
 
-pub(super) fn check_cue(p: &Path, rel: &str, entry: &mut FileEntry, issues: &mut Vec<Issue>) {
-    let bytes = match fs::read(p) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            issues.push(Issue::new(
-                Severity::Warning,
-                "cue-read",
-                rel,
-                format!("读取失败：{error}"),
-            ));
-            return;
-        }
-    };
-    entry.details.push(text_encoding_info(&bytes));
-    let has_bom = bytes.starts_with(&[0xef, 0xbb, 0xbf]);
-    let utf8 = std::str::from_utf8(if has_bom { &bytes[3..] } else { &bytes }).is_ok();
-    if !utf8 {
-        issues.push(Issue::new(
-            Severity::Error,
-            "cue-encoding",
-            rel,
-            "CUE 不是 UTF-8",
-        ));
-        return;
-    }
-    if !has_bom {
-        issues.push(Issue::new(
-            Severity::Warning,
-            "cue-no-bom",
-            rel,
-            "CUE 是 UTF-8，但没有 BOM",
-        ));
-    }
-    entry
-        .details
-        .push(if has_bom { "UTF-8 BOM" } else { "UTF-8" }.into());
-    let text = decode_text(&bytes, None);
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.to_ascii_uppercase().starts_with("REM COMMENT")
-            || trimmed.to_ascii_uppercase().starts_with("COMMENT ")
-        {
-            issues.push(Issue::new(
-                Severity::Error,
-                "cue-comment",
-                rel,
-                "CUE 应删除 comment 和可能透露放流者信息的条目",
-            ));
-            break;
-        }
-    }
-    let mut last_index = None;
-    for line in text.lines() {
-        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
-        if fields.len() >= 3 && fields[0].eq_ignore_ascii_case("INDEX") {
-            match parse_cue_index(fields[2]) {
-                Some(index) if last_index.is_none_or(|last| index > last) => {
-                    last_index = Some(index)
-                }
-                Some(_) => issues.push(Issue::new(
+#[derive(Default)]
+pub(super) struct Albums {
+    pub sheets: BTreeMap<String, Sheet>,
+    pub uncertain: std::collections::BTreeSet<String>,
+    pub covers: Covers,
+}
+
+impl Albums {
+    pub fn add_cue(
+        &mut self,
+        path: &Path,
+        rel: &str,
+        entry: &mut FileEntry,
+        issues: &mut Vec<Issue>,
+    ) {
+        if let Some(sheet) = super::cue::check_cue(path, rel, entry, issues) {
+            if self.sheets.insert(sheet.target.clone(), sheet).is_some() {
+                issues.push(Issue::new(
                     Severity::Error,
-                    "cue-index-order",
+                    "cue-audio-layout",
                     rel,
-                    "CUE 的 INDEX 时间点没有严格递增",
-                )),
-                None => issues.push(Issue::new(
-                    Severity::Error,
-                    "cue-index-format",
-                    rel,
-                    format!("无效的 CUE INDEX 时间点: {}", fields[2]),
-                )),
+                    "同一音频被多个 CUE 引用",
+                ));
             }
+        } else {
+            self.uncertain.insert(split(rel).0.to_owned());
         }
     }
-    let mut referenced_audio = BTreeSet::new();
-    for line in text.lines() {
-        let upper = line.to_ascii_uppercase();
-        if let Some(pos) = upper.find("FILE \"") {
-            let rest = &line[pos + 6..];
-            if let Some(end) = rest.find('"') {
-                let reference = &rest[..end];
-                let target = p.parent().unwrap_or(Path::new("")).join(reference);
-                if matches!(ext(&target).as_str(), "flac" | "wv") {
-                    referenced_audio.insert(reference.to_ascii_lowercase());
-                }
-                if !target.exists() {
+
+    pub fn check_audio(
+        &mut self,
+        path: &Path,
+        rel: &str,
+        entry: &mut FileEntry,
+        issues: &mut Vec<Issue>,
+        rules: &RuleSet,
+    ) {
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) => {
+                issues.push(Issue::new(
+                    Severity::Error,
+                    "file-read",
+                    rel,
+                    format!("无法读取音频，未完成检查。{e}"),
+                ));
+                return;
+            }
+        };
+        let ext = ext(path);
+        let parsed = if ext == "flac" {
+            streams::flac(file)
+        } else {
+            streams::other(file, &ext)
+        };
+        let mut stream = match parsed {
+            Ok(s) => s,
+            Err(e) => {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                ) {
                     issues.push(Issue::new(
                         Severity::Error,
-                        "cue-missing-audio",
+                        "invalid-signature",
                         rel,
-                        format!("CUE 引用的文件不存在: {}", &rest[..end]),
+                        format!("无法解析 {ext} 音频。{e}"),
                     ));
+                } else {
+                    issues.push(Issue::new(
+                        Severity::Error,
+                        "file-read",
+                        rel,
+                        format!("读取音频失败。{e}"),
+                    ));
+                }
+                return;
+            }
+        };
+        let rate = stream.info.sample_rate;
+        let bits = stream.info.bits_per_sample;
+        let mut description = format!("{rate} Hz / {} ch", stream.info.channels);
+        if bits != 0 {
+            description.push_str(&format!(" / {bits} bit"));
+        }
+        if let Some(bytes) = stream.flac_bytes
+            && stream.samples > 0
+        {
+            let raw = (stream.info.channels * bits * stream.samples).div_ceil(8);
+            let ratio = bytes as f64 / raw as f64;
+            description.push_str(&format!(" / {:.2}%", ratio * 100.));
+            if ratio > rules.config.limits.flac_compression_warn_ratio {
+                issues.push(Issue::new(
+                    Severity::Warning,
+                    "flac-compression",
+                    rel,
+                    format!(
+                        "音频数据与 PCM 大小比为 {:.2}%，请复核压缩设置，无法据此推断压缩等级",
+                        ratio * 100.
+                    ),
+                ));
+            }
+        }
+        entry.details.push(description);
+        let sheet = self.sheets.get(&rel.to_ascii_lowercase());
+        if let Some(sheet) = sheet {
+            sheet.check_duration(stream.samples, rate, issues);
+            stream.info.whole_track = true;
+        }
+        if in_area(rel, "CDs") {
+            if ext == "flac" && bits == 32 {
+                issues.push(Issue::new(
+                    Severity::Error,
+                    "cd-32bit-format",
+                    rel,
+                    "32 位无损音频应使用 WavPack（.wv）",
+                ));
+            }
+            if matches!(ext.as_str(), "flac" | "wv") {
+                let album = album_directory(rel).map(|s| split(s).1).unwrap_or("");
+                let hires = bits > 16 || rate > 48000;
+                if hires {
+                    entry.details.push("Hi-Res".into());
+                }
+                match parse_hires_album(album) {
+                    Some((depth, khz)) if bits != depth || rate != khz * 1000 => {
+                        issues.push(Issue::new(
+                            Severity::Error,
+                            "cd-hires-mismatch",
+                            rel,
+                            format!(
+                                "目录声明 {depth}bit_{khz}kHz，实际为 {bits}bit_{}kHz",
+                                rate as f64 / 1000.
+                            ),
+                        ));
+                    }
+                    None if hires && !album.contains("bit_") => {
+                        issues.push(Issue::new(
+                            Severity::Error,
+                            "cd-hires-missing",
+                            rel,
+                            format!(
+                                "Hi-Res 目录缺少音质标记，实际为 {bits}bit_{}kHz",
+                                rate as f64 / 1000.
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if sheet.is_some() {
+                let mut tags = stream.info.tags.clone();
+                if stream.info.has_picture {
+                    tags.push("PICTURE".into());
+                }
+                if !tags.is_empty() {
+                    issues.push(Issue::new(
+                        Severity::Error,
+                        "cd-image-metadata",
+                        rel,
+                        format!("整轨音频应删除全部标签和图片，发现 {}", tags.join("、")),
+                    ));
+                }
+            } else if !self.uncertain.contains(split(rel).0) {
+                check_split(rel, &stream, issues);
+                if let Some(data) = &stream.picture {
+                    entry.details.push(self.covers.record(data, rel, rules));
                 }
             }
         }
+        entry.audio = Some(stream.info);
     }
-    if referenced_audio.len() != 1 {
+}
+
+fn check_split(rel: &str, stream: &streams::Stream, issues: &mut Vec<Issue>) {
+    if stream.count > 1 {
         issues.push(Issue::new(
             Severity::Error,
-            "cue-audio-layout",
+            "cd-cover-count",
             rel,
-            format!(
-                "整轨 CUE 应引用且仅引用一个 FLAC/WavPack 文件，实际为 {} 个",
-                referenced_audio.len()
-            ),
+            format!("分轨只能嵌入一张封面，实际 {} 张", stream.count),
         ));
-    }
-}
-
-pub(super) fn parse_cue_index(value: &str) -> Option<u64> {
-    let mut fields = value.split(':');
-    let minutes = fields.next()?.parse::<u64>().ok()?;
-    let seconds = fields.next()?.parse::<u64>().ok()?;
-    let frames = fields.next()?.parse::<u64>().ok()?;
-    if fields.next().is_some() || seconds >= 60 || frames >= 75 {
-        return None;
-    }
-    Some((minutes * 60 + seconds) * 75 + frames)
-}
-
-fn cue_references_audio(cue: &Path, audio_name: &str) -> bool {
-    let Ok(bytes) = fs::read(cue) else {
-        return false;
-    };
-    let text = decode_text(&bytes, None);
-    text.lines().any(|line| {
-        let upper = line.to_ascii_uppercase();
-        let Some(pos) = upper.find("FILE \"") else {
-            return false;
-        };
-        let rest = &line[pos + 6..];
-        let Some(end) = rest.find('"') else {
-            return false;
-        };
-        Path::new(&rest[..end])
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(audio_name))
-    })
-}
-
-pub(super) fn has_cue_for_audio(audio: &Path) -> bool {
-    let Some(parent) = audio.parent() else {
-        return false;
-    };
-    let Some(audio_name) = audio.file_name().map(|name| name.to_string_lossy()) else {
-        return false;
-    };
-    let Ok(entries) = fs::read_dir(parent) else {
-        return false;
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| ext(path) == "cue")
-        .any(|cue| cue_references_audio(&cue, &audio_name))
-}
-
-pub(super) fn check_flac(
-    p: &Path,
-    rel: &str,
-    entry: &mut FileEntry,
-    issues: &mut Vec<Issue>,
-    rules: &RuleSet,
-) {
-    let Ok(data) = fs::read(p) else { return };
-    if data.len() < 42 || &data[..4] != b"fLaC" {
+    } else if stream.wrong_role {
         issues.push(Issue::new(
             Severity::Error,
-            "invalid-signature",
+            "cd-cover-format",
             rel,
-            "FLAC 文件头无效",
+            "嵌入的图片标记为背封或其他用途，缺少正封面",
         ));
-        return;
     }
-    if data[4] & 0x7f != 0 || u32::from_be_bytes([0, data[5], data[6], data[7]]) != 34 {
-        return;
-    }
-    let x = u64::from_be_bytes(data[18..26].try_into().unwrap());
-    let rate = (x >> 44) & 0xfffff;
-    let channels = ((x >> 41) & 7) + 1;
-    let bits = ((x >> 36) & 31) + 1;
-    let samples = x & 0xfffffffff;
-    let raw = (channels * bits * samples).div_ceil(8);
-    let mut audio_size = None;
-    let mut at = 4usize;
-    let mut has_picture = false;
-    let mut tags = Vec::new();
-    while at + 4 <= data.len() {
-        let header = data[at];
-        let kind = header & 0x7f;
-        let length = ((data[at + 1] as usize) << 16)
-            | ((data[at + 2] as usize) << 8)
-            | data[at + 3] as usize;
-        at += 4;
-        let Some(block) = data.get(at..at.saturating_add(length)) else {
-            break;
-        };
-        if kind == 6 {
-            has_picture = true;
-        } else if kind == 4 {
-            tags.extend(flac_tag_keys(block));
-        }
-        at += length;
-        if header & 0x80 != 0 {
-            audio_size = Some(data.len() - at);
-            break;
-        }
-    }
-    let Some(audio_size) = audio_size else {
+    let unexpected = stream
+        .info
+        .tags
+        .iter()
+        .filter(|key| {
+            matches!(
+                key.as_str(),
+                "COMMENT"
+                    | "DESCRIPTION"
+                    | "LYRICS"
+                    | "UNSYNCEDLYRICS"
+                    | "CUESHEET"
+                    | "RIPPER"
+                    | "RIPPINGTOOL"
+                    | "ACCURATERIPID"
+            ) || key.starts_with("REPLAYGAIN_")
+                || key.starts_with("MUSICBRAINZ_")
+                || key.starts_with("ACCURATERIP_")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if !unexpected.is_empty() {
         issues.push(Issue::new(
             Severity::Error,
-            "invalid-signature",
+            "cd-track-metadata",
             rel,
-            "FLAC 元数据块不完整",
+            format!("分轨需移除非固定标签 {}", unexpected.join("、")),
         ));
-        return;
-    };
-    let whole_track = has_cue_for_audio(p);
-    entry.audio = Some(AudioInfo {
-        sample_rate: rate,
-        bits_per_sample: bits,
-        channels,
-        has_picture,
-        whole_track,
-        tags: tags.clone(),
-    });
-    if rel.split('/').any(|part| part == "CDs") {
-        let album = rel
-            .split('/')
-            .find(|part| part.contains("bit_") && part.contains("kHz"));
-        if let Some(album) = album
-            && let Some((declared_bits, declared_rate)) = parse_hires_album(album)
-            && (bits != declared_bits || rate != declared_rate * 1000)
+    }
+    let name = split(rel).1;
+    if let Some((number, title)) = name.rsplit_once('.').and_then(|p| p.0.split_once(". ")) {
+        if let Some(track) = stream.number
+            && number.parse::<u32>().ok() != Some(track)
         {
             issues.push(Issue::new(
-                Severity::Error,
-                "cd-hires-mismatch",
+                Severity::Warning,
+                "cd-track-tag",
                 rel,
-                format!(
-                    "目录声明 {declared_bits}bit_{declared_rate}kHz，实际为 {bits}bit_{}kHz",
-                    rate / 1000
-                ),
+                format!("文件名曲号与 TRACKNUMBER {track} 不一致"),
             ));
         }
-        if whole_track && !tags.is_empty() {
-            issues.push(Issue::new(
-                Severity::Error,
-                "cd-image-metadata",
-                rel,
-                format!("整轨音频必须删除所有 metadata，发现: {}", tags.join(", ")),
-            ));
-        }
-    }
-    if raw > 0 {
-        let ratio = audio_size as f64 / raw as f64;
-        entry.details.push(format!(
-            "{} Hz / {} bit / {:.2}%",
-            rate,
-            bits,
-            ratio * 100.0
-        ));
-        if ratio > rules.config.limits.flac_compression_warn_ratio {
+        if let Some(tag) = &stream.title
+            && !tag.is_empty()
+            && tag.trim() != title.trim()
+        {
             issues.push(Issue::new(
                 Severity::Warning,
-                "flac-compression",
+                "cd-track-title",
                 rel,
-                format!("压缩率 {:.2}% 偏高，可能未压缩", ratio * 100.0),
+                "文件名曲名与 TITLE 不同，请核对官方写法和文件名字符替换",
             ));
         }
     }
-    if rate > 48000 || bits > 16 {
-        entry.details.push("Hi-Res".into());
-    }
-}
-
-fn le_u32(bytes: &[u8]) -> Option<(u32, &[u8])> {
-    let (head, tail) = bytes.split_at_checked(4)?;
-    Some((u32::from_le_bytes(head.try_into().ok()?), tail))
-}
-
-pub(super) fn flac_tag_keys(mut block: &[u8]) -> Vec<String> {
-    let Some((vendor_len, rest)) = le_u32(block) else {
-        return Vec::new();
-    };
-    block = rest.get(vendor_len as usize..).unwrap_or_default();
-    let Some((count, mut rest)) = le_u32(block) else {
-        return Vec::new();
-    };
-    let mut keys = Vec::new();
-    for _ in 0..count {
-        let Some((length, tail)) = le_u32(rest) else {
-            break;
-        };
-        let Some((value, tail)) = tail.split_at_checked(length as usize) else {
-            break;
-        };
-        rest = tail;
-        if let Some(equal) = value.iter().position(|byte| *byte == b'=') {
-            keys.push(String::from_utf8_lossy(&value[..equal]).to_string());
-        }
-    }
-    keys
 }
 
 fn parse_hires_album(album: &str) -> Option<(u64, u64)> {
@@ -416,19 +379,25 @@ mod tests {
         let stream = (44100u64 << 44) | (1 << 41) | (15 << 36) | 100;
         data[18..26].copy_from_slice(&stream.to_be_bytes());
         data.extend([6, 0, 1, 0]);
-        data.extend([0; 256]);
+        let mut picture = [0; 256];
+        picture[28..32].copy_from_slice(&224u32.to_be_bytes());
+        data.extend(picture);
         data.extend([0x81, 0, 0, 64]);
         data.extend([0; 64]);
         let start = data.len();
         for (bytes, warn) in [(200, false), (380, true)] {
             data.resize(start + bytes, 0);
+            data[start..start + 2].copy_from_slice(&[0xff, 0xf8]);
             fs::write(&path, &data).unwrap();
             let mut issues = Vec::new();
             let mut entry = FileEntry::default();
-            check_flac(&path, "track.flac", &mut entry, &mut issues, &rules);
+            Albums::default().check_audio(&path, "track.flac", &mut entry, &mut issues, &rules);
             assert_eq!(issues.iter().any(|i| i.code == "flac-compression"), warn);
             assert!(entry.details[0].contains(if warn { "95.00%" } else { "50.00%" }));
         }
+        data[start] = 0;
+        fs::write(&path, &data).unwrap();
+        assert!(streams::flac(fs::File::open(&path).unwrap()).is_err());
         let _ = fs::remove_file(path);
     }
 }

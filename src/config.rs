@@ -5,82 +5,6 @@ use std::{collections::BTreeMap, env, fs, path::Path};
 
 pub const DEFAULT_RULES_TOML: &str = include_str!("../ati-rules.toml");
 
-const KNOWN_RULES: &[&str] = &[
-    "ass-line-ending",
-    "ass-mod-tag",
-    "ass-no-bom",
-    "ass-private-section",
-    "ass-read",
-    "ass-style",
-    "ass-unused-style",
-    "audio-default-count",
-    "audio-language",
-    "cd-cover-count",
-    "cd-cover-name",
-    "cd-cover-resolution",
-    "cd-forbidden-file",
-    "cd-format-mismatch",
-    "cd-hires-mismatch",
-    "cd-image-metadata",
-    "cd-split-cover",
-    "cd-split-cover-embedded",
-    "chapter-default-name",
-    "chapter-first-time",
-    "chapter-language-mixed",
-    "chapter-redundant",
-    "cue-audio-layout",
-    "cue-comment",
-    "cue-encoding",
-    "cue-index-format",
-    "cue-index-order",
-    "cue-missing-audio",
-    "cue-no-bom",
-    "empty-file",
-    "episode-numbering",
-    "file-read",
-    "filename-audio-count",
-    "filename-resolution",
-    "filename-video-codec",
-    "flac-compression",
-    "font-missing",
-    "font-package-directory",
-    "font-package-empty",
-    "font-package-format",
-    "font-package-read",
-    "invalid-directory-name",
-    "invalid-name",
-    "invalid-season-name",
-    "invalid-series-name",
-    "invalid-signature",
-    "matroska-read",
-    "mka-audio-default",
-    "mka-without-mkv",
-    "mkv-video-missing",
-    "path-too-long",
-    "png-compression",
-    "private-torrent",
-    "scan-jpeg-extension",
-    "scan-numbering",
-    "season-profile-mismatch",
-    "single-file",
-    "subtitle-default",
-    "subtitle-language",
-    "tampered-log",
-    "torrent-announce",
-    "torrent-file-version",
-    "torrent-path-encoding",
-    "torrent-path-order",
-    "torrent-piece-hashes",
-    "torrent-piece-size",
-    "torrent-protocol",
-    "tracker-list",
-    "unexpected-character",
-    "video-default",
-    "video-interlaced",
-    "video-language",
-    "webp-dimensions",
-];
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InspectionConfig {
@@ -129,6 +53,7 @@ pub struct NamingConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaConfig {
+    pub use_ffprobe: bool,
     pub spoken_languages: Vec<String>,
     pub default_chapter_languages: Vec<String>,
     pub default_chapter_pattern: String,
@@ -152,6 +77,7 @@ pub struct RuleSet {
     pub(crate) config: InspectionConfig,
     series_name: Regex,
     season_name: Regex,
+    profile: Regex,
     normal_file_name: Regex,
     special_file_name: Regex,
     torrent_filename: Regex,
@@ -183,6 +109,15 @@ impl RuleSet {
             .map_err(|error| format!("内置规则配置无效: {error}"))?;
         let overlay = toml::from_str::<toml::Value>(override_text)
             .map_err(|error| format!("TOML 规则配置无效: {error}"))?;
+        // The bundled table is the registry. Reject misspelled overrides before
+        // merging, including complete tables with both enabled and severity.
+        if let Some(overrides) = overlay.get("rules").and_then(toml::Value::as_table) {
+            for code in overrides.keys() {
+                if base["rules"].get(code).is_none() {
+                    return Err(format!("未知规则代码: {code}"));
+                }
+            }
+        }
         merge(&mut base, overlay);
         let merged = toml::to_string(&base).map_err(|error| error.to_string())?;
         Self::parse(&merged)
@@ -211,6 +146,7 @@ impl RuleSet {
                 "naming.group_pattern/title_pattern",
                 &format!(r"^\[{group}\] {title}$"),
             )?,
+            profile: compile("naming.profile_pattern", &format!(r"^(?:{profile})$"))?,
             season_name: compile(
                 "naming.profile_pattern",
                 &format!(r"^\[{group}\] {title} \[(?<ati_profile>{profile})\]$"),
@@ -245,6 +181,10 @@ impl RuleSet {
 
     pub fn season_name(&self) -> &Regex {
         &self.season_name
+    }
+
+    pub(crate) fn is_profile(&self, token: &str) -> bool {
+        self.profile.is_match(token)
     }
 
     pub fn normal_file_name(&self) -> &Regex {
@@ -317,10 +257,15 @@ fn validate(config: &InspectionConfig) -> Result<(), String> {
     {
         return Err("协议、区块大小和媒体语言允许列表不得为空".into());
     }
-    for code in config.rules.keys() {
-        if !KNOWN_RULES.contains(&code.as_str()) {
-            return Err(format!("未知规则代码: {code}"));
-        }
+    if !compile(
+        "media.default_chapter_pattern",
+        &config.media.default_chapter_pattern,
+    )?
+    .capture_names()
+    .flatten()
+    .any(|n| n == "number")
+    {
+        return Err("media.default_chapter_pattern 必须包含 number 捕获组".into());
     }
     Ok(())
 }
@@ -333,8 +278,31 @@ mod tests {
     #[test]
     fn bundled_configuration_is_valid_and_complete() {
         let rules = RuleSet::bundled().unwrap();
-        for code in KNOWN_RULES {
-            assert!(rules.config.rules.contains_key(*code), "missing {code}");
+        let re = Regex::new(r#"(?-u)Issue::new\(\s*Severity::(\w+),\s*"([a-z0-9-]+)""#).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in walkdir::WalkDir::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
+            .into_iter()
+            .map(Result::unwrap)
+        {
+            if entry.path().extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(entry.path()).unwrap();
+            for found in re.captures_iter(source.split("#[cfg(test)]").next().unwrap()) {
+                let code = &found[2];
+                let Some(policy) = rules.config.rules.get(code) else {
+                    panic!("missing {code} in {}", entry.path().display());
+                };
+                assert_eq!(
+                    policy.severity.as_str(),
+                    found[1].to_ascii_lowercase(),
+                    "{code} default severity"
+                );
+                seen.insert(code.to_owned());
+            }
+        }
+        for code in rules.config.rules.keys() {
+            assert!(seen.contains(code), "unused rule {code}");
         }
     }
 

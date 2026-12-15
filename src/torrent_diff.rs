@@ -53,6 +53,7 @@ impl Row {
 pub(crate) struct TorrentDiff {
     pub rows: Vec<Row>,
     unchanged: usize,
+    version_warning: Option<String>,
 }
 
 impl TorrentDiff {
@@ -61,10 +62,14 @@ impl TorrentDiff {
         for row in &self.rows {
             counts[row.kind() as usize] += 1usize;
         }
-        format!(
+        let mut summary = format!(
             "新增 {} · 移除 {} · 大小变化 {} · 一致 {}（仅比较路径和大小，未校验内容）",
             counts[0], counts[1], counts[2], self.unchanged
-        )
+        );
+        if let Some(warning) = &self.version_warning {
+            summary.push_str(warning);
+        }
+        summary
     }
 }
 
@@ -72,6 +77,14 @@ fn sizes(path: &Path) -> Result<BTreeMap<String, u64>, String> {
     let torrent = torrent::load(path)?;
     if torrent.meta.protocol == "v2" {
         return Err(format!("无法比较纯 v2 种子的文件列表：{}", path.display()));
+    }
+    if let Some(error) = torrent.issues.first() {
+        return Err(format!(
+            "无法可靠比较种子清单，{} 的 {} 存在问题。{}",
+            path.display(),
+            error.path,
+            error.message
+        ));
     }
     let mut sizes = BTreeMap::new();
     for file in torrent.files {
@@ -83,7 +96,23 @@ fn sizes(path: &Path) -> Result<BTreeMap<String, u64>, String> {
     Ok(sizes)
 }
 
+fn version(path: &Path) -> Option<u64> {
+    path.file_name()?
+        .to_str()?
+        .strip_suffix(".torrent")?
+        .rsplit_once(".v")?
+        .1
+        .parse()
+        .ok()
+}
+
 pub(crate) fn compare(old: &Path, new: &Path) -> Result<TorrentDiff, String> {
+    let version_warning = match (version(old), version(new)) {
+        (Some(a), Some(b)) if old != new && a.checked_add(1) != Some(b) => Some(format!(
+            " · 若为同一项目连续制种，请核对版本号 v{a} → v{b}（应加一）"
+        )),
+        _ => None,
+    };
     let old = sizes(old)?;
     let mut new = sizes(new)?;
     let mut rows = Vec::new();
@@ -105,5 +134,9 @@ pub(crate) fn compare(old: &Path, new: &Path) -> Result<TorrentDiff, String> {
     }));
     // Stable sort preserves the maps' path order within each category.
     rows.sort_by_key(Row::kind);
-    Ok(TorrentDiff { rows, unchanged })
+    Ok(TorrentDiff {
+        rows,
+        unchanged,
+        version_warning,
+    })
 }

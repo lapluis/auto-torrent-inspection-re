@@ -6,34 +6,29 @@
 
 ### 种子与制种
 
-- 解析 bencode 与单/多文件 torrent，兼容 `name.utf-8`、声明编码和常见 GBK 老种子
+- 解析单文件和多文件 torrent，分别核对主名称、UTF-8 别名和路径，报告字段冲突、重复路径及损坏的清单条目。旧编码可用于查看文件名，校验仍要求 UTF-8。
 - 展示 Tracker 分层、comment/source、创建者、私有标记、piece size、SHA-1 info hash 与 magnet
 - 检查 BitTorrent V1、完整路径排序（整份清单采用字节序或 TorrentUtilsR 分段自然排序）、UTF-8 名称、public 标记、4/8/16 MiB 区块、版本化种子文件名与 announce/Tracker 一致性
 
 ### 目录、媒体与字幕
 
-- 检查 VCB-S 命名、路径长度、组合/零宽字符、空文件与文件签名
-- 对照项目或季度目录与直属 MKV、MP4 正片文件名的规格标签，按不一致的标签汇总数量和示例（season-profile-mismatch）。目录和种子均适用，跳过 SPs 等子目录及外挂文件。
-- 解析 Matroska 轨道和章节，检查语言、Default、逐行扫描、章节起点/编号/语言，并核对文件名中的视频/音频格式与轨道数量；MKA 继承同目录同名 MKV 的命名
-- 检查 ASS 的 UTF-8 BOM、CRLF、Aegisub 隐私字段、字体、Style 与 mod 标签；读取 7Z/ZIP 内 TTF/OTF 名称并报告缺失字体和错误打包层级
-- 检查 PNG 压缩率（阈值可配置）与 WEBP 最大边
-
-分辨率检查允许宽度为 1280、1920、3840 的视频在宽高比不超过 2.5:1 的横向裁边范围内沿用 720p、1080p、4K 标记，也接受实际高度标记。
-
-ASS 检查按文件定位未定义样式，统计 Dialogue 和 `\r` 引用。全项目均未引用的非 Default 样式默认只显示为信息（`ass-unused-style`）。单个字体默认最多读取 128 MiB，可通过 `limits.max_font_mib` 调整（1～512）。字体包读取不完整时，保留已识别字体，无法核实的引用列入 `ass.unverified_fonts`。
+- 检查 VCB-S 命名、从盘根开始计算的路径长度、组合字符、零宽字符、空文件和文件签名。
+- 核对系列、季度、正片及特典的目录和编号。按规格汇总季度名与正片名的差异（`season-profile-mismatch`），单独提示混入的 OVA 或 OAD。快速检查和种子检查也会执行。
+- 从 Matroska 轨道读取编码、位深和色度采样信息，与文件名中的画质、分辨率、音视频格式和音轨数交叉核对。区分常见裁边与分辨率冲突，检查每组章节的时间、编号和语言。
+- 按同目录、完整基名配对 MKA 与 MKV、ASS 与视频。检查 ASS 的 UTF-8 BOM、CRLF、无用段、事件时间、样式、署名和扩展标签。
+- 按季度核对实际显示文字所用的字体，处理 `\fn`、`\r` 和绘图模式。检查压缩包层级、重复文件、未用字体和 Unicode 字符覆盖，读取不完整时把无法核实的引用列入 `ass.unverified_fonts`。单个字体默认最多读取 128 MiB，可通过 `limits.max_font_mib` 调整。
 
 ### 专辑与扫图
 
-- 检查 CUE 的 UTF-8 BOM、音频引用和 comment；仅被 CUE 引用的 FLAC/WavPack 按整轨处理
-- 自动区分 EAC、XLD 与未知日志，校验 EAC 的 Rijndael-256 和 XLD 完整性签名
-- 提取 FLAC STREAMINFO、PICTURE 与 Vorbis Comment，排除所有元数据块后计算音频压缩率，核对 Hi-Res 声明；无对应 CUE 的 FLAC 按分轨检查嵌入封面
-- 检查专辑格式、Cover、禁止文件，以及扫图扩展名、尺寸和连续编号
-- 按大小+扩展名发现重复文件；本地深度扫描再以标准 CRC32 确认
+- 按完整路径核对专辑日期、SPCD 编号、格式顺序、碟片层级、曲名和曲号。读取 FLAC、WavPack、MP3、AAC/M4A 信息，核对 Hi-Res 标记及整轨、分轨标签。
+- 检查 CUE 编码、同目录 FILE 引用和 TRACK、TITLE、INDEX，包括时间范围。核对 LOG 文件名和位置，区分 EAC/XLD 签名无效与无法验证。
+- 区分整轨外置 Cover.jpg、分轨嵌入封面和 Scans 扫图。检查图片类型、数量、短边和 JPEG 元数据，按专辑及 SHA-256 合并共用封面的重复报告。
+- 检查扫图模板名、数字编号、分卷目录、画集 7Z 层级与存储方式、WebP 最大边和 PNG 压缩率。CRC32 仅对本地深度检查的同后缀同大小候选计算。
 
 ### 工作流
 
 - 桌面检查在后台线程执行，状态栏显示枚举、逐文件和 CRC 进度，可随时取消
-- 检查正片/特典序号缺失；按相对路径和精确字节数比较旧、新种子
+- 按相对路径和字节数比较新旧种子，两个版本号可识别时提示是否逐次递增
 - CUE 修复支持预览、显式保存及 `.bak` 备份
 - 本地文件支持“打开文件”（或双击）、资源管理器“定位文件”与主列表右键菜单（打开、定位、编码/内容、复制路径、复制检查结果）
 - “编码 / 内容”展示 CUE、ASS、LOG 的编码证据、BOM、解码错误、换行计数与带行号正文；“检查日志”汇总全部诊断及文件信息，均可搜索和分页
@@ -42,8 +37,9 @@ ASS 检查按文件定位未定义样式，统计 Dialogue 和 `\r` 引用。全
 
 ## 环境要求
 
-- 构建：Rust 1.88 或更新版本（edition 2024；代码使用 `slice::as_chunks`）
-- 核心检查与 CLI 不依赖 .NET 或 Win32；桌面程序仅支持 Windows
+- 构建需要 Rust 1.88 或更新版本（edition 2024）。
+- 核心检查与 CLI 不依赖 .NET 或 Win32，桌面程序仅支持 Windows。
+- 本地深度检查可选用 PATH 中的 `ffprobe`，用于读取 MP4 轨道和章节，补充 MKV、MP4 色彩、帧率和音画时间检查。未找到时会汇总提示未检查的项目。可用 `[media]` 下的 `use_ffprobe = false` 关闭。快速模式和种子检查不会启动外部程序。
 
 ## 安装与构建
 
@@ -151,7 +147,7 @@ severity = "info"
 - “查看结构”使用 Win32 原生可展开目录树，按需懒加载子节点并支持路径过滤与目录大小/文件数聚合
 - 本地文件打开/定位使用侧栏按钮、双击或主列表右键菜单；删除、URL 下载和 WebP readme 生成尚未移植
 
-MP4 轨道级检查暂未内置；当前只检查文件签名与命名。需要 Codec Profile、色彩参数、精确帧率、音画同步、图像内容或假无损判定时，仍应配合 MPNG 和人工检查。完整对照见 [`docs/original-functionality.md`](docs/original-functionality.md)。
+成品元数据可帮助定位画质标记、轨道延迟和时长异常。逐帧画面、实际音画同步、假无损、字幕渲染和例外情况仍需复核。详细范围见 [规则覆盖](docs/rule-coverage.md) 和 [旧版对照](docs/original-functionality.md)。
 
 ## 开发与测试
 
@@ -161,7 +157,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-`tests/parity.rs` 覆盖与旧版行为对齐的端到端回归；其余单元测试位于各模块内。发布构建使用 LTO 与符号剥离。
+`tests/parity.rs` 覆盖旧版行为回归，`tests/collation.rs` 覆盖整理组规范样例与跨目录检查，其余单元测试位于各模块内。发布构建使用 LTO 与符号剥离。
 
 ## 项目结构
 
@@ -177,18 +173,22 @@ src/
     tree_window.rs     可展开目录树窗口（懒加载 / 路径过滤）
   inspect.rs           检查调度、进度与取消控制
   inspect/
-    audio.rs           CUE、FLAC 与 EAC/XLD 日志检查
+    audio.rs           音轨、专辑与 EAC/XLD 日志
+    streams.rs         音频流和标签读取
+    cue.rs / covers.rs CUE 与封面检查
     checks.rs          制种、命名、目录、签名、字体与图片检查
     duplicates.rs      重复文件预筛与 CRC32 校验
   torrent.rs / bencode.rs / torrent_diff.rs
-  media.rs             Matroska 轨道与章节
+  media.rs             轨道、规格与章节
+  media/probe.rs       本地 ffprobe 读取
+  naming.rs            季度、正片、特典和外挂文件
   ass.rs / font.rs     字幕与字体包
   eac_log.rs / xld_log.rs
   cue_repair.rs        CUE 预览与安全修复
   encoding.rs          文本编码识别、置信度评估与解码
   config.rs            规则配置
   layout.rs / model.rs / parity.rs / util.rs
-tests/parity.rs
+tests/parity.rs / tests/collation.rs
 docs/
 examples/
 ati-rules.toml

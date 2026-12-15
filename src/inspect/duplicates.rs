@@ -1,7 +1,7 @@
 //! Duplicate file detection by size/extension pre-filter and optional CRC32 verification.
 use super::{InspectControl, InspectError, InspectStage};
 use crate::{
-    model::{DuplicateGroup, Report},
+    model::{DuplicateGroup, Issue, Report, Severity},
     util::crc32_file_with_cancel,
 };
 use std::{collections::BTreeMap, path::Path};
@@ -44,8 +44,18 @@ pub(super) fn duplicates_by_size(
             for rel in files {
                 control.check()?;
                 let p = Path::new(&r.input).join(&rel);
-                if let Ok(crc) = crc32_file_with_cancel(&p, control.cancel) {
-                    crc_groups.entry(crc).or_default().push(rel)
+                match crc32_file_with_cancel(&p, control.cancel) {
+                    Ok(crc) => crc_groups.entry(crc).or_default().push(rel),
+                    Err(err) => {
+                        control.check()?;
+                        r.crc_failures += 1;
+                        r.issues.push(Issue::new(
+                            Severity::Error,
+                            "crc-unverified",
+                            rel,
+                            format!("CRC32 读取失败，重复文件检查未完成。{err}"),
+                        ));
+                    }
                 }
                 control.check()?;
                 processed += 1;

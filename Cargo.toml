@@ -11,6 +11,7 @@ base64 = "0.22.1"
 crc32fast = "1.5.0"
 encoding_rs = "0.8.35"
 imagesize = { version = "0.14.0", default-features = false, features = ["jpeg", "png", "webp"] }
+lofty = { version = "0.24.0", default-features = false }
 matroska = "0.30.1"
 natord = "1.0.9"
 percent-encoding = "2.3.2"

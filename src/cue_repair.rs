@@ -124,7 +124,7 @@ fn check_path(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn safe_basename(name: &str) -> bool {
+pub(crate) fn safe_basename(name: &str) -> bool {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains(':') {
         return false;
     }
